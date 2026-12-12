@@ -678,6 +678,12 @@ Set `PADDLEOCR_TIMEOUT` (seconds or duration string like `1h`) when large docume
 
 A synchronous **PaddleOCR.local** service returns its response only when parsing is done. When a PaddleOCR timeout is configured, that timeout alone bounds the request and `LLM_HTTP_RESPONSE_HEADER_TIMEOUT` does not apply to it.
 
+### How can slow local models complete Knowledge Compiler requests?
+
+`KNOWLEDGE_COMPILER_CHAT_TIMEOUT` sets the wall-clock limit for each Knowledge Compiler chat attempt as a Go duration. Its default is `20m`; unset, invalid, zero, and negative values use the default. For an OpenAI-API-Compatible local model that needs up to an hour, set `KNOWLEDGE_COMPILER_CHAT_TIMEOUT=60m` and `LLM_HTTP_RESPONSE_HEADER_TIMEOUT=60m` in the RAGFlow server environment. Restart the server to apply the HTTP client setting.
+
+`LLM_HTTP_RESPONSE_HEADER_TIMEOUT` defaults to `20m` and accepts a positive Go duration; unset, invalid, zero, and negative values use the default. It also affects other provider calls using the shared HTTP clients. Earlier caller deadlines and cancellation still apply, and other providers can impose their own shorter limits. Retries are bounded separately, so a compilation can take longer than the per-attempt timeout.
+
 ---
 
 ### How do I use Ollama with RAGFlow for local LLM inference?

@@ -17,6 +17,7 @@
 package common
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,6 +31,54 @@ import (
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 )
+
+func TestSchemeSafeHeaderTimeoutAndContext(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(150 * time.Millisecond):
+			_, _ = io.WriteString(w, "ok")
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	for _, tc := range []struct {
+		name      string
+		header    string
+		deadline  time.Duration
+		wantError bool
+	}{
+		{"header expires first", "30ms", time.Second, true},
+		{"header override permits response", "1s", time.Second, false},
+		{"context expires first", "1s", 30 * time.Millisecond, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(EnvLLMHTTPResponseHeaderTimeout, tc.header)
+			client := newSchemeSafeHTTPClient()
+			ctx, cancel := context.WithTimeout(t.Context(), tc.deadline)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := client.Do(req)
+			if resp != nil {
+				resp.Body.Close()
+			}
+			if (err != nil) != tc.wantError {
+				t.Fatalf("error = %v, want error %v", err, tc.wantError)
+			}
+		})
+	}
+	client := newSchemeSafeHTTPClient()
+	req, err := http.NewRequest(http.MethodGet, "file:///etc/passwd", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := client.Do(req); err == nil {
+		resp.Body.Close()
+		t.Fatal("scheme-safe client accepted file URL")
+	}
+}
 
 func TestDriverHTTPClientLogsProviderRequestAndResponseWhenEnabled(t *testing.T) {
 	t.Setenv(EnvLLMDebug, "true")

@@ -934,8 +934,12 @@ func (c *kcChatInvoker) Chat(ctx context.Context, req kc.ChatRequest) (*kc.ChatR
 				// Bound each attempt so a stalled LLM provider eventually releases its
 				// compile sub-batch. Knowledge compilation prompts can be large and some
 				// providers legitimately need several minutes to return a response.
-				attemptCtx, cancel := context.WithTimeout(ctx, kcChatAttemptTimeout)
+				timeout := appcommon.KnowledgeCompilerChatTimeout()
+				attemptCtx, cancel := context.WithTimeout(ctx, timeout)
 				defer cancel()
+				if _, ok := chatModel.ModelDriver.(*models.OpenAIAPICompatibleModel); ok {
+					attemptCtx = models.WithCompilerChatTimeout(attemptCtx, timeout)
+				}
 				r, err := func() (*models.ChatResponse, error) {
 					finishIO := runtime.TrackIO(ctx, "Compiler", "LLM call", "")
 					defer finishIO()
@@ -1017,11 +1021,6 @@ func chatConfigForRequest(req kc.ChatRequest) *models.ChatConfig {
 // retried. Each attempt may run up to the driver's HTTP timeout, so the count
 // stays small to avoid unbounded wall-clock latency inside one compile.
 const kcChatRetryMax = 5
-
-// kcChatAttemptTimeout bounds a single Chat call per retry attempt. It matches
-// the non-streaming provider deadline so the knowledge-compiler adapter does
-// not cancel a valid long-running response before the provider does.
-const kcChatAttemptTimeout = 20 * time.Minute
 
 // kcChatRetryDelay is the initial exponential-backoff delay between retries.
 const kcChatRetryDelay = 2 * time.Second

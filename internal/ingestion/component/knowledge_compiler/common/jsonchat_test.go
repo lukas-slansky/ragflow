@@ -18,6 +18,30 @@ type failChatInvoker struct {
 	err   error
 }
 
+type compilerRetryCheck struct {
+	t     *testing.T
+	calls int
+}
+
+func (c *compilerRetryCheck) Chat(_ context.Context, req ChatRequest) (*ChatResponse, error) {
+	if !req.DisableRetry {
+		c.t.Error("GenJSON did not disable the inner retry loop")
+	}
+	c.calls++
+	return nil, context.DeadlineExceeded
+}
+
+func TestGenJSONTimeoutRetriesRemainBounded(t *testing.T) {
+	chat := &compilerRetryCheck{t: t}
+	ctx := WithRetryDelay(t.Context(), time.Millisecond)
+	if _, err := GenJSON(ctx, chat, ChatRequest{}); err == nil {
+		t.Fatal("expected timeout")
+	}
+	if chat.calls != 6 {
+		t.Fatalf("calls = %d, want 6", chat.calls)
+	}
+}
+
 func (f *failChatInvoker) Chat(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
 	f.mu.Lock()
 	f.calls++

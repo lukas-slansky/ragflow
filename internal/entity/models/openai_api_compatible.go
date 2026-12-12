@@ -27,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"ragflow/internal/common"
 )
@@ -37,6 +38,13 @@ import (
 // OpenAIAPIChat class.
 type OpenAIAPICompatibleModel struct {
 	*VllmModel
+}
+
+type compilerChatTimeoutKey struct{}
+
+// WithCompilerChatTimeout supplies the non-streaming compiler call's budget.
+func WithCompilerChatTimeout(ctx context.Context, timeout time.Duration) context.Context {
+	return context.WithValue(ctx, compilerChatTimeoutKey{}, timeout)
 }
 
 // NewOpenAIAPICompatibleModel creates a new OpenAI-API-Compatible model instance
@@ -99,7 +107,11 @@ func (m *OpenAIAPICompatibleModel) ChatWithMessages(ctx context.Context, modelNa
 	reqBody := buildRequestBody(chatModelConfig, modelName, messages, false)
 	applyVllmCompatibleThinking(reqBody, modelName, chatModelConfig)
 
-	body, err := m.baseModel.doRequest(ctx, url, apiConfig, reqBody, nonStreamCallTimeout)
+	timeout := nonStreamCallTimeout
+	if budget, ok := ctx.Value(compilerChatTimeoutKey{}).(time.Duration); ok && budget > 0 {
+		timeout = budget
+	}
+	body, err := m.baseModel.doRequest(ctx, url, apiConfig, reqBody, timeout)
 	if err != nil {
 		return nil, err
 	}
