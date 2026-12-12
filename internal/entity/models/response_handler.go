@@ -62,7 +62,7 @@ func HandleNonStreamingResponse(ctx context.Context, body []byte, modelUsage *co
 
 	if content == nil && len(toolCalls) == 0 {
 		if finishReason == FinishReasonLength {
-			return nil, &EmptyLengthResponseError{}
+			return nil, &EmptyLengthResponseError{ReportedUsage: reportedChatUsage(result)}
 		}
 		return nil, fmt.Errorf("no choices in response")
 	}
@@ -87,6 +87,7 @@ func HandleNonStreamingResponse(ctx context.Context, body []byte, modelUsage *co
 		ToolCalls:     toolCalls,
 		Usage:         usage,
 		FinishReason:  finishReason,
+		ReportedUsage: reportedChatUsage(result),
 	}, nil
 }
 

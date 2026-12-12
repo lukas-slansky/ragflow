@@ -57,21 +57,38 @@ func tokenUsageFromRaw(rawUsage map[string]any) *TokenUsage {
 // extractToken reads a numeric field from a map, trying each key in order.
 // Returns 0 when no key is present or the value is not a number.
 func extractToken(m map[string]any, keys ...string) int {
+	value, _ := reportedToken(m, keys...)
+	return value
+}
+
+func reportedToken(m map[string]any, keys ...string) (int, bool) {
 	for _, k := range keys {
 		if v, ok := m[k]; ok {
 			switch val := v.(type) {
 			case float64:
-				return int(val)
+				return int(val), true
 			case int:
-				return val
+				return val, true
 			case int64:
-				return int(val)
+				return int(val), true
 			case json.Number:
 				if n, err := val.Int64(); err == nil {
-					return int(n)
+					return int(n), true
 				}
 			}
 		}
 	}
-	return 0
+	return 0, false
+}
+
+func reportedChatUsage(body map[string]any) ReportedChatUsage {
+	raw, _ := body["usage"].(map[string]any)
+	var usage ReportedChatUsage
+	if n, ok := reportedToken(raw, "prompt_tokens", "input_tokens"); ok {
+		usage.Prompt = &n
+	}
+	if n, ok := reportedToken(raw, "completion_tokens", "output_tokens"); ok {
+		usage.Completion = &n
+	}
+	return usage
 }

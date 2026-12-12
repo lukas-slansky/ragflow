@@ -891,7 +891,9 @@ type kcChatInvoker struct {
 	db       *gorm.DB
 }
 
-func (c *kcChatInvoker) Chat(ctx context.Context, req kc.ChatRequest) (*kc.ChatResponse, error) {
+func (c *kcChatInvoker) Chat(ctx context.Context, req kc.ChatRequest) (_ *kc.ChatResponse, resultErr error) {
+	ctx, finish := kc.BeginChat(ctx)
+	defer func() { finish(resultErr) }()
 	llmID := c.llmID
 	if req.LLMID != "" {
 		llmID = req.LLMID
@@ -941,15 +943,38 @@ func (c *kcChatInvoker) Chat(ctx context.Context, req kc.ChatRequest) (*kc.ChatR
 				if _, ok := chatModel.ModelDriver.(*models.OpenAIAPICompatibleModel); ok {
 					attemptCtx = models.WithCompilerChatTimeout(attemptCtx, timeout)
 				}
+				started := time.Now()
 				r, err := func() (*models.ChatResponse, error) {
 					finishIO := runtime.TrackIO(ctx, "Compiler", "LLM call", "")
 					defer finishIO()
 					return chatModel.ChatWithMessages(attemptCtx, msgs, config, nil)
 				}()
+				duration := time.Since(started)
 				var emptyLength *models.EmptyLengthResponseError
-				if req.JSONMode && ((r != nil && r.FinishReason == models.FinishReasonLength) || errors.As(err, &emptyLength)) {
+				var finishReason models.FinishReason
+				var usage models.ReportedChatUsage
+				if r != nil {
+					finishReason = r.FinishReason
+					usage = r.ReportedUsage
+					// Other response parsers may expose totals without
+					// preserving whether an individual zero was reported.
+					if r.Usage != nil {
+						if usage.Prompt == nil && r.Usage.PromptTokens > 0 {
+							usage.Prompt = &r.Usage.PromptTokens
+						}
+						if usage.Completion == nil && r.Usage.CompletionTokens > 0 {
+							usage.Completion = &r.Usage.CompletionTokens
+						}
+					}
+				}
+				if errors.As(err, &emptyLength) {
+					finishReason = models.FinishReasonLength
+					usage = emptyLength.ReportedUsage
+				}
+				if req.JSONMode && finishReason == models.FinishReasonLength {
 					err = &kc.OutputLengthError{}
 				}
+				kc.RecordProviderAttempt(ctx, duration, string(finishReason), usage.Prompt, usage.Completion, err)
 				if err != nil {
 					if !req.DisableRetry {
 						final := !compilerChatCanRetry(err) || attempt > kcChatRetryMax

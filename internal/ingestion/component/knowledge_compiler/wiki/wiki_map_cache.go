@@ -109,8 +109,10 @@ func (p *wikiPipeline) runVersionedMap() error {
 		resolved[version.index] = true
 	}
 
-	batches := common.PackBatches(misses, wikiMapTokenBudget, p.deps.Tokenizer)
-	batchExtracts, err := runMapBatches(p.ctx, batches, p.deps.Progress.Sub(0, 6).Sub(0, 2), p.mapBatch)
+	runID := common.NewDiagnosticID()
+	logMapCache(runID, true, len(versions)-len(misses), len(misses), len(p.inputs.Chunks)-len(versions))
+	batches, counts := common.PackBatchesWithTokenCounts(misses, wikiMapTokenBudget, p.deps.Tokenizer)
+	batchExtracts, err := runMapBatches(p.ctx, batches, p.deps.Progress.Sub(0, 6).Sub(0, 2), mapBatchGroup{runID, "cache_miss", counts}, p.mapBatch)
 	if err != nil {
 		return err
 	}
@@ -157,8 +159,8 @@ func (p *wikiPipeline) runVersionedMap() error {
 		}
 		uncacheable = append(uncacheable, chunk)
 	}
-	uncacheableBatches := common.PackBatches(uncacheable, wikiMapTokenBudget, p.deps.Tokenizer)
-	uncachedExtracts, err := runMapBatches(p.ctx, uncacheableBatches, p.deps.Progress.Sub(0, 6).Sub(1, 2), p.mapBatch)
+	uncacheableBatches, counts := common.PackBatchesWithTokenCounts(uncacheable, wikiMapTokenBudget, p.deps.Tokenizer)
+	uncachedExtracts, err := runMapBatches(p.ctx, uncacheableBatches, p.deps.Progress.Sub(0, 6).Sub(1, 2), mapBatchGroup{runID, "uncacheable", counts}, p.mapBatch)
 	if err != nil {
 		return err
 	}

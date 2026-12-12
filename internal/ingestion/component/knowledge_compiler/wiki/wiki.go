@@ -34,6 +34,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"ragflow/internal/agent/runtime"
 	appcommon "ragflow/internal/common"
@@ -384,19 +385,9 @@ func (p *wikiPipeline) run() error {
 		return err
 	}
 	appcommon.Info("wiki: MAP done",
-		zap.String("dataset_id", p.datasetID),
-		zap.String("doc_id", p.runKey()),
-		zap.Int("batches", len(p.mapExtracts)),
+		zap.Int("extracts", len(p.mapExtracts)),
 		zap.Int("raw_entities", countExtractEntities(p.mapExtracts)))
 	runtime.ReportProgressMessage(p.ctx, "Compiler", fmt.Sprintf("Wiki MAP Done: input_chunks=%d output_batches=%d entities=%d concepts=%d claims=%d relations=%d topics=%d", len(p.inputs.Chunks), len(p.mapExtracts), countExtractEntities(p.mapExtracts), countExtractConcepts(p.mapExtracts), countExtractClaims(p.mapExtracts), countExtractRelations(p.mapExtracts), countExtractTopics(p.mapExtracts)))
-	appcommon.Debug("wiki: MAP intermediate",
-		zap.String("dataset_id", p.datasetID),
-		zap.String("doc_id", p.runKey()),
-		zap.Int("batches", len(p.mapExtracts)),
-		zap.Strings("entities", extractEntitiesDebug(p.mapExtracts)),
-		zap.Strings("concepts", extractConceptDebug(p.mapExtracts)),
-		zap.Strings("claims", extractClaimDebug(p.mapExtracts)),
-		zap.Strings("relations", extractRelationDebug(p.mapExtracts)))
 	runtime.ReportProgressMessage(p.ctx, "Compiler", fmt.Sprintf("Wiki REDUCE Started: input_entities=%d input_concepts=%d input_claims=%d input_relations=%d", countExtractEntities(p.mapExtracts), countExtractConcepts(p.mapExtracts), countExtractClaims(p.mapExtracts), countExtractRelations(p.mapExtracts)))
 	p.deps.Progress.Sub(0, 6).Report(p.ctx, 1)
 	reduced := reduceExtracts(p.mapExtracts)
@@ -551,52 +542,8 @@ func conceptDebug(c wikiConcept) string {
 	return c.Term
 }
 
-func claimDebug(c wikiClaim) string {
-	return c.Subject + ": " + c.Statement
-}
-
 func relationDebug(r wikiRelation) string {
 	return fmt.Sprintf("%s-[%s]->%s", r.From, r.Type, r.To)
-}
-
-func extractEntitiesDebug(extracts []wikiExtract) []string {
-	var out []string
-	for bi, ex := range extracts {
-		for _, e := range ex.Entities {
-			out = append(out, fmt.Sprintf("batch%d:%s", bi, entityDebug(e)))
-		}
-	}
-	return out
-}
-
-func extractConceptDebug(extracts []wikiExtract) []string {
-	var out []string
-	for bi, ex := range extracts {
-		for _, c := range ex.Concepts {
-			out = append(out, fmt.Sprintf("batch%d:%s", bi, conceptDebug(c)))
-		}
-	}
-	return out
-}
-
-func extractClaimDebug(extracts []wikiExtract) []string {
-	var out []string
-	for bi, ex := range extracts {
-		for _, c := range ex.Claims {
-			out = append(out, fmt.Sprintf("batch%d:%s", bi, claimDebug(c)))
-		}
-	}
-	return out
-}
-
-func extractRelationDebug(extracts []wikiExtract) []string {
-	var out []string
-	for bi, ex := range extracts {
-		for _, r := range ex.Relations {
-			out = append(out, fmt.Sprintf("batch%d:%s", bi, relationDebug(r)))
-		}
-	}
-	return out
 }
 
 func entitiesDebug(es []wikiEntity) []string {
@@ -662,8 +609,10 @@ func (p *wikiPipeline) runMap() error {
 	// tokens per batch (was a hard-coded 4096) leaves generous headroom for the
 	// extraction payload; oversize batches caused truncated, unparseable JSON
 	// (unexpected end of JSON input) on the real pipeline.
-	batches := common.PackBatches(p.inputs.Chunks, wikiMapTokenBudget, p.deps.Tokenizer)
-	extracts, err := runMapBatches(p.ctx, batches, p.deps.Progress.Sub(0, 6), p.mapBatch)
+	batches, counts := common.PackBatchesWithTokenCounts(p.inputs.Chunks, wikiMapTokenBudget, p.deps.Tokenizer)
+	runID := common.NewDiagnosticID()
+	logMapCache(runID, false, 0, 0, len(p.inputs.Chunks))
+	extracts, err := runMapBatches(p.ctx, batches, p.deps.Progress.Sub(0, 6), mapBatchGroup{runID, "non_versioned", counts}, p.mapBatch)
 	if err != nil {
 		return err
 	}
@@ -681,11 +630,24 @@ func (p *wikiPipeline) wikiMode() string {
 	return "entity"
 }
 
+type mapBatchGroup struct {
+	runID       uint64
+	name        string
+	tokenCounts []int
+}
+
+func logMapCache(runID uint64, enabled bool, hits, misses, uncacheable int) {
+	appcommon.Info("wiki: MAP cache lookup",
+		zap.Uint64("map_run_id", runID), zap.Bool("cache_enabled", enabled),
+		zap.Int("cache_hits", hits), zap.Int("cache_misses", misses), zap.Int("uncacheable_chunks", uncacheable))
+}
+
 func runMapBatches(
 	ctx context.Context,
 	batches [][]common.Chunk,
 	window progress.Window,
-	mapBatch func([]common.Chunk) (wikiExtract, error),
+	group mapBatchGroup,
+	mapBatch func(context.Context, []common.Chunk) (wikiExtract, error),
 ) ([]wikiExtract, error) {
 	if len(batches) == 0 {
 		return nil, nil
@@ -695,11 +657,23 @@ func runMapBatches(
 	jobs := make([]func() error, 0, len(batches))
 	for i, batch := range batches {
 		i, batch := i, batch
-		jobs = append(jobs, func() error {
+		jobs = append(jobs, func() (err error) {
+			started := time.Now()
+			batchID := common.NewDiagnosticID()
+			defer func() {
+				duration := time.Since(started)
+				appcommon.Info("wiki: MAP batch finished",
+					zap.Uint64("map_run_id", group.runID), zap.Uint64("batch_id", batchID),
+					zap.String("batch_group", group.name), zap.Int("batch_index", i+1), zap.Int("batch_total", len(batches)),
+					zap.Int("source_chunks", len(batch)), zap.Int("estimated_source_tokens", group.tokenCounts[i]),
+					zap.Int("packing_budget", wikiMapTokenBudget), zap.Bool("oversized_chunk", group.tokenCounts[i] > wikiMapTokenBudget),
+					zap.Duration("duration", duration), zap.String("outcome", common.DiagnosticOutcome(ctx, err)))
+			}()
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			extract, err := mapBatch(batch)
+			batchCtx := common.WithChatBatch(common.WithChatPhase(ctx, "wiki_map"), batchID)
+			extract, err := mapBatch(batchCtx, batch)
 			if err != nil {
 				return err
 			}
@@ -715,10 +689,10 @@ func runMapBatches(
 	return extracts, nil
 }
 
-func (p *wikiPipeline) mapBatch(batch []common.Chunk) (wikiExtract, error) {
+func (p *wikiPipeline) mapBatch(ctx context.Context, batch []common.Chunk) (wikiExtract, error) {
 	parserConfig, _ := p.inputs.VariantSpecific["parser_config"].(map[string]any)
 	user, _ := buildWikiMapPrompt(p.docID, batch, parserConfig, p.param.Language)
-	raw, err := common.GenJSON(p.ctx, p.deps.Chat, common.ChatRequest{
+	raw, err := common.GenJSON(ctx, p.deps.Chat, common.ChatRequest{
 		LLMID:        p.llmID,
 		SystemPrompt: wikiMapSystem,
 		UserPrompt:   user,
@@ -1072,7 +1046,7 @@ func (p *wikiPipeline) runRefinePage(
 			}
 			break
 		}
-		resp, err := p.deps.Chat.Chat(p.ctx, req)
+		resp, err := p.deps.Chat.Chat(common.WithChatPhase(p.ctx, "wiki_refine"), req)
 		if err != nil {
 			return wikiPageResult{}, err
 		}
@@ -1146,7 +1120,7 @@ func (p *wikiPipeline) runPlanBatch(batch wikiExtract, batchIndex, batchTotal, q
 		"topics":              utility.MustJSON(batch.Topics),
 		"planning_mode_rules": planningModeRules,
 	})
-	raw, err := common.GenJSON(p.ctx, p.deps.Chat, common.ChatRequest{
+	raw, err := common.GenJSON(common.WithChatPhase(p.ctx, "wiki_plan"), p.deps.Chat, common.ChatRequest{
 		LLMID:        p.llmID,
 		SystemPrompt: wikiPlanSystem,
 		UserPrompt:   user,
@@ -1519,7 +1493,7 @@ func (p *wikiPipeline) resolveMaybePlanPage(page wikiPlanPage, candidates []comm
 	if len(candidates) == 0 {
 		return nil, nil
 	}
-	raw, err := common.GenJSON(p.ctx, p.deps.Chat, common.ChatRequest{
+	raw, err := common.GenJSON(common.WithChatPhase(p.ctx, "wiki_plan_reconcile"), p.deps.Chat, common.ChatRequest{
 		LLMID:        p.llmID,
 		SystemPrompt: wikiPlanReconcileSystem,
 		UserPrompt: renderWikiTemplate(wikiPlanReconcileUserTemplate, map[string]string{

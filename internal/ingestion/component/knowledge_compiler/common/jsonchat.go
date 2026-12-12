@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/kaptinlin/jsonrepair"
-	"go.uber.org/zap"
 
 	"ragflow/internal/agent/runtime"
 	"ragflow/internal/common"
@@ -74,7 +73,9 @@ func GenJSONOrArray(ctx context.Context, chat ChatInvoker, req ChatRequest, retr
 	return genJSON(ctx, chat, req, tryUnmarshalJSONOrArrayErr, retryMax...)
 }
 
-func genJSON(ctx context.Context, chat ChatInvoker, req ChatRequest, unmarshalFn func(string) (map[string]any, error), retryMax ...int) (map[string]any, error) {
+func genJSON(ctx context.Context, chat ChatInvoker, req ChatRequest, unmarshalFn func(string) (map[string]any, error), retryMax ...int) (_ map[string]any, resultErr error) {
+	ctx, finish := BeginChat(ctx)
+	defer func() { finish(resultErr) }()
 	maxRetries := jsonRetryMax
 	if len(retryMax) > 0 {
 		maxRetries = retryMax[0]
@@ -94,11 +95,14 @@ func genJSON(ctx context.Context, chat ChatInvoker, req ChatRequest, unmarshalFn
 	failureReporter := RetryFailureReporter{}
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		resp, err := chat.Chat(ctx, req)
+		category := "malformed_json"
 		if err != nil {
+			category = chatErrorCategory(ctx, err)
 			// Permanent chat errors (auth, unknown model, context-length,
 			// cancelled ctx) cannot succeed on a retry; escape immediately.
 			var lengthErr *OutputLengthError
 			if errors.As(err, &lengthErr) || !common.IsTransientError(err) {
+				recordJSONAttempt(ctx, attempt+1, category, err, false)
 				if message, ok := failureReporter.FailureMessage(attempt+1, maxRetries+1, 0, err, true); ok {
 					runtime.ReportProgressMessage(ctx, "Compiler", message)
 				}
@@ -109,40 +113,30 @@ func genJSON(ctx context.Context, chat ChatInvoker, req ChatRequest, unmarshalFn
 			lastErr = err
 		} else {
 			if resp != nil && resp.FinishReason == "length" {
-				return nil, &OutputLengthError{}
+				err := &OutputLengthError{}
+				recordJSONAttempt(ctx, attempt+1, "output_length", err, false)
+				return nil, err
 			}
 			if repaired, repairErr := RepairJSONText(resp.Content); repairErr == nil {
 				if m, unmarshalErr := unmarshalFn(repaired); unmarshalErr == nil {
+					recordJSONAttempt(ctx, attempt+1, "none", nil, false)
 					if message, ok := failureReporter.RecoveryMessage(attempt + 1); ok {
 						runtime.ReportProgressMessage(ctx, "Compiler", message)
 					}
 					return m, nil
-				} else {
-					common.Info("knowledge_compiler: GenJSON unparseable repaired candidate",
-						zap.Int("attempt", attempt),
-						zap.Int("len", len(repaired)), zap.Error(unmarshalErr))
 				}
 			} else {
 				candidates := jsonCandidates(resp.Content)
 				for _, candidate := range candidates {
 					if m, err := unmarshalFn(candidate); err == nil {
+						recordJSONAttempt(ctx, attempt+1, "none", nil, false)
 						return m, nil
 					}
-				}
-				// A non-JSON reply must NOT be persisted/reused; discard it and
-				// immediately re-issue the call so a formatting hiccup does not
-				// abort the whole compile. Log candidate length and the unmarshal
-				// error only — the raw body may carry customer-derived content
-				// (PII), so it is deliberately excluded from the log.
-				for i, candidate := range candidates {
-					_, perr := unmarshalFn(candidate)
-					common.Info("knowledge_compiler: GenJSON unparseable candidate",
-						zap.Int("attempt", attempt), zap.Int("candidate", i),
-						zap.Int("len", len(candidate)), zap.Error(perr))
 				}
 			}
 			lastErr = fmt.Errorf("knowledge_compiler: LLM response is not parseable JSON (%d bytes)", len(resp.Content))
 		}
+		recordJSONAttempt(ctx, attempt+1, category, lastErr, attempt < maxRetries && ctx.Err() == nil)
 		if attempt == maxRetries {
 			if message, ok := failureReporter.FailureMessage(attempt+1, maxRetries+1, 0, lastErr, true); ok {
 				runtime.ReportProgressMessage(ctx, "Compiler", message)
@@ -156,9 +150,6 @@ func genJSON(ctx context.Context, chat ChatInvoker, req ChatRequest, unmarshalFn
 		if message, ok := failureReporter.FailureMessage(attempt+1, maxRetries+1, d, lastErr, false); ok {
 			runtime.ReportProgressMessage(ctx, "Compiler", message)
 		}
-		common.Info("knowledge_compiler: GenJSON attempt failed, retrying",
-			zap.Int("attempt", attempt), zap.Duration("delay", d),
-			zap.Error(lastErr))
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()

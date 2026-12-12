@@ -195,7 +195,7 @@ func TestRunMapBatches_PreservesBatchOrderWithSubmitter(t *testing.T) {
 		{{ID: "fast-1", Text: "fast-1"}},
 		{{ID: "fast-2", Text: "fast-2"}},
 	}
-	got, err := runMapBatches(context.Background(), batches, progress.Window{}, func(batch []common.Chunk) (wikiExtract, error) {
+	got, err := runMapBatches(context.Background(), batches, progress.Window{}, mapBatchGroup{tokenCounts: make([]int, len(batches))}, func(_ context.Context, batch []common.Chunk) (wikiExtract, error) {
 		if batch[0].ID == "slow" {
 			time.Sleep(25 * time.Millisecond)
 		}

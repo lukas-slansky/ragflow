@@ -88,6 +88,12 @@ type ChatResponse struct {
 	ToolCalls     []map[string]interface{} `json:"tool_calls,omitempty"`
 	Usage         *TokenUsage              `json:"usage,omitempty"`
 	FinishReason  FinishReason             `json:"-"`
+	ReportedUsage ReportedChatUsage        `json:"-"`
+}
+
+// ReportedChatUsage distinguishes a missing provider counter from a reported zero.
+type ReportedChatUsage struct {
+	Prompt, Completion *int
 }
 
 // FinishReason is a normalized non-streaming completion reason.
@@ -100,7 +106,9 @@ const (
 
 // EmptyLengthResponseError preserves a length finish reason when a provider
 // returns no content. Its message matches the existing empty-response error.
-type EmptyLengthResponseError struct{}
+type EmptyLengthResponseError struct {
+	ReportedUsage ReportedChatUsage
+}
 
 func (*EmptyLengthResponseError) Error() string { return "no choices in response" }
 
