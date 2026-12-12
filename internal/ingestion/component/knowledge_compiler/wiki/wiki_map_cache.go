@@ -18,36 +18,41 @@ package wiki
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 
 	ragflowcommon "ragflow/internal/common"
 	"ragflow/internal/ingestion/component/knowledge_compiler/common"
 )
 
-const wikiMapActiveStateSchemaVersion = "topic-path-v2"
+const (
+	wikiMapActiveStateSchemaVersion = "topic-path-v2"
+	wikiMapCacheKeyVersion          = "batch-v1"
+	wikiMapPackingVersion           = "greedy-v1"
+)
 
 type wikiMapChunkVersion struct {
-	index       int
-	chunk       common.Chunk
 	key         string
 	contentHash string
 }
 
-// runVersionedMap reuses immutable per-chunk MAP results and only submits cache
-// misses to the LLM. Results are split back to one payload per source chunk so
-// a later active snapshot can add or retract evidence at chunk granularity.
-func (p *wikiPipeline) runVersionedMap() error {
+// runVersionedMap reuses immutable per-chunk results for the same ordered
+// batch inputs. The active snapshot tracks evidence at chunk granularity.
+func (p *wikiPipeline) runVersionedMap(budget int) error {
 	templateFingerprint, err := p.wikiMapTemplateFingerprint()
 	if err != nil {
 		return err
 	}
 	llmFingerprint := wikiMapHash(p.llmID)
+	// Active-state lineage predates batch-aware cache keys and is independent
+	// of the packing budget so evidence can be reconciled in either direction.
 	p.activeStateKey = wikiMapHash(strings.Join([]string{
 		p.tenantID, p.datasetID, p.docID, templateFingerprint, llmFingerprint,
 		wikiMapActiveStateSchemaVersion, "active",
 	}, "\x00"))
-	p.previousActiveState = wikiMapActiveSnapshot{Chunks: map[string]wikiMapActiveChunk{}}
+	p.previousActiveState = wikiMapActiveSnapshot{}
 	if activeStore, ok := p.deps.WikiMapVersions.(common.WikiMapActiveStateStore); ok {
 		payload, err := activeStore.GetWikiMapActiveState(p.ctx, p.tenantID, p.datasetID, p.activeStateKey)
 		if err != nil {
@@ -59,71 +64,65 @@ func (p *wikiPipeline) runVersionedMap() error {
 			}
 		}
 	}
-	if p.previousActiveState.Chunks == nil {
-		p.previousActiveState.Chunks = map[string]wikiMapActiveChunk{}
-	}
 
-	versions := make([]wikiMapChunkVersion, 0, len(p.inputs.Chunks))
-	keys := make([]string, 0, len(p.inputs.Chunks))
-	for i, chunk := range p.inputs.Chunks {
+	var cacheable, uncacheable []common.Chunk
+	for _, chunk := range p.inputs.Chunks {
 		if strings.TrimSpace(chunk.ID) == "" {
-			continue
+			uncacheable = append(uncacheable, chunk)
+		} else {
+			cacheable = append(cacheable, chunk)
 		}
-		contentHash := wikiMapHash(common.FirstNonEmpty(chunk.Text, chunk.Content))
-		key := wikiMapHash(strings.Join([]string{
-			p.tenantID,
-			p.datasetID,
-			p.docID,
-			chunk.ID,
-			contentHash,
-			templateFingerprint,
-			llmFingerprint,
-		}, "\x00"))
-		versions = append(versions, wikiMapChunkVersion{index: i, chunk: chunk, key: key, contentHash: contentHash})
-		keys = append(keys, key)
 	}
-
+	batches, counts := common.PackBatchesWithTokenCounts(cacheable, budget, p.deps.Tokenizer)
+	versions, keys := p.identifyWikiMapVersions(batches, len(cacheable), budget, templateFingerprint, llmFingerprint)
 	cached, err := p.deps.WikiMapVersions.GetWikiMapVersions(p.ctx, p.tenantID, p.datasetID, keys)
 	if err != nil {
 		return fmt.Errorf("wiki: load MAP versions: %w", err)
 	}
 
-	extracts := make([]wikiExtract, len(p.inputs.Chunks))
-	resolved := make([]bool, len(p.inputs.Chunks))
-	misses := make([]common.Chunk, 0, len(versions))
-	toSave := make([]common.WikiMapVersion, 0, len(versions))
-	versionByChunkID := make(map[string]wikiMapChunkVersion, len(versions))
-	for _, version := range versions {
-		versionByChunkID[version.chunk.ID] = version
-		payload, ok := cached[version.key]
-		if !ok {
-			misses = append(misses, version.chunk)
-			continue
+	extracts := make([]wikiExtract, len(cacheable))
+	var missBatches [][]common.Chunk
+	var missCounts, missOffsets []int
+	hits := 0
+	offset := 0
+	for i, batch := range batches {
+		needsExtraction := false
+		for j, chunk := range batch {
+			key := versions[offset+j].key
+			payload, ok := cached[key]
+			if !ok {
+				needsExtraction = true
+				continue
+			}
+			if err := json.Unmarshal(payload, &extracts[offset+j]); err != nil {
+				return fmt.Errorf("wiki: decode MAP version %s for chunk %s: %w", key, chunk.ID, err)
+			}
+			hits++
 		}
-		if err := json.Unmarshal(payload, &extracts[version.index]); err != nil {
-			return fmt.Errorf("wiki: decode MAP version %s for chunk %s: %w", version.key, version.chunk.ID, err)
+		if needsExtraction {
+			missBatches = append(missBatches, batch)
+			missCounts = append(missCounts, counts[i])
+			missOffsets = append(missOffsets, offset)
 		}
-		// Stamp the effective compiler mode on the in-memory extract. The mode is
-		// part of the dataset FINALIZE contract and cache rows remain immutable.
-		extracts[version.index].Mode = p.wikiMode()
-		resolved[version.index] = true
+		offset += len(batch)
 	}
 
 	runID := common.NewDiagnosticID()
-	logMapCache(runID, true, len(versions)-len(misses), len(misses), len(p.inputs.Chunks)-len(versions))
-	batches, counts := common.PackBatchesWithTokenCounts(misses, wikiMapTokenBudget, p.deps.Tokenizer)
-	batchExtracts, err := runMapBatches(p.ctx, batches, p.deps.Progress.Sub(0, 6).Sub(0, 2), mapBatchGroup{runID, "cache_miss", counts}, p.mapBatch)
+	logMapCache(runID, true, budget, hits, len(cacheable)-hits, len(uncacheable))
+	group := mapBatchGroup{runID, "cache_miss", budget, missCounts}
+	batchExtracts, err := runMapBatches(p.ctx, missBatches, p.deps.Progress.Sub(0, 6).Sub(0, 2), group, p.mapBatch)
 	if err != nil {
 		return err
 	}
-	for i, batch := range batches {
-		if i >= len(batchExtracts) {
-			return fmt.Errorf("wiki: MAP batch result missing at index %d", i)
-		}
+	toSave := make([]common.WikiMapVersion, 0, len(cacheable)-hits)
+	for i, batch := range missBatches {
 		perChunk := splitWikiExtractByChunk(batchExtracts[i], batch)
-		for _, chunk := range batch {
-			version, ok := versionByChunkID[chunk.ID]
-			if !ok {
+		for j, chunk := range batch {
+			index := missOffsets[i] + j
+			version := versions[index]
+			// A partial hit still runs the complete original batch. Its existing
+			// rows are authoritative; fill only missing rows for this identity.
+			if _, found := cached[version.key]; found {
 				continue
 			}
 			extract := perChunk[chunk.ID]
@@ -131,8 +130,7 @@ func (p *wikiPipeline) runVersionedMap() error {
 			if err != nil {
 				return fmt.Errorf("wiki: encode MAP version for chunk %s: %w", chunk.ID, err)
 			}
-			extracts[version.index] = extract
-			resolved[version.index] = true
+			extracts[index] = extract
 			toSave = append(toSave, common.WikiMapVersion{
 				Key:                 version.key,
 				TenantID:            p.tenantID,
@@ -150,54 +148,93 @@ func (p *wikiPipeline) runVersionedMap() error {
 		return fmt.Errorf("wiki: save MAP versions: %w", err)
 	}
 
-	// Chunks without a stable id cannot form a reusable cache identity. Keep the
-	// old batched behavior for them instead of inventing positional ids.
-	var uncacheable []common.Chunk
-	for i, chunk := range p.inputs.Chunks {
-		if resolved[i] {
-			continue
-		}
-		uncacheable = append(uncacheable, chunk)
-	}
-	uncacheableBatches, counts := common.PackBatchesWithTokenCounts(uncacheable, wikiMapTokenBudget, p.deps.Tokenizer)
-	uncachedExtracts, err := runMapBatches(p.ctx, uncacheableBatches, p.deps.Progress.Sub(0, 6).Sub(1, 2), mapBatchGroup{runID, "uncacheable", counts}, p.mapBatch)
+	uncacheableBatches, counts := common.PackBatchesWithTokenCounts(uncacheable, budget, p.deps.Tokenizer)
+	group = mapBatchGroup{runID, "uncacheable", budget, counts}
+	uncachedExtracts, err := runMapBatches(p.ctx, uncacheableBatches, p.deps.Progress.Sub(0, 6).Sub(1, 2), group, p.mapBatch)
 	if err != nil {
 		return err
 	}
 
-	for _, extract := range extracts {
+	p.trackActiveMapChanges(cacheable, versions, extracts, uncachedExtracts)
+	return nil
+}
+
+// identifyWikiMapVersions keys each per-chunk row by its position within the
+// exact MAP prompt batch. Moving an unchanged batch intact can reuse its rows.
+func (p *wikiPipeline) identifyWikiMapVersions(batches [][]common.Chunk, chunkCount, budget int, templateFingerprint, llmFingerprint string) ([]wikiMapChunkVersion, []string) {
+	scope := wikiMapHash(strings.Join([]string{
+		wikiMapCacheKeyVersion, wikiMapPackingVersion, strconv.Itoa(budget),
+		wikiMapHash(p.tenantID), wikiMapHash(p.datasetID), wikiMapHash(p.docID), templateFingerprint, llmFingerprint,
+	}, "\x00"))
+	versions := make([]wikiMapChunkVersion, 0, chunkCount)
+	keys := make([]string, 0, chunkCount)
+	for _, batch := range batches {
+		start := len(versions)
+		var identity strings.Builder
+		identity.WriteString(scope)
+		for _, chunk := range batch {
+			contentHash := wikiMapHash(common.FirstNonEmpty(chunk.Text, chunk.Content))
+			// Both digests are fixed width, so member boundaries are unambiguous.
+			identity.WriteString(wikiMapHash(chunk.ID))
+			identity.WriteString(contentHash)
+			versions = append(versions, wikiMapChunkVersion{contentHash: contentHash})
+		}
+		batchKey := wikiMapHash(identity.String())
+		for i := range batch {
+			key := wikiMapHash(batchKey + ":" + strconv.Itoa(i))
+			versions[start+i].key = key
+			keys = append(keys, key)
+		}
+	}
+	return versions, keys
+}
+
+func (p *wikiPipeline) trackActiveMapChanges(cacheable []common.Chunk, versions []wikiMapChunkVersion, extracts, uncacheableExtracts []wikiExtract) {
+	p.nextActiveState = wikiMapActiveSnapshot{Chunks: make(map[string]wikiMapActiveChunk, len(cacheable))}
+	for i, chunk := range cacheable {
+		extract := extracts[i]
+		// Keep the effective compiler mode in memory and leave cache rows immutable.
+		extract.Mode = p.wikiMode()
 		if wikiExtractHasContent(extract) {
 			p.mapExtracts = append(p.mapExtracts, extract)
 		}
-	}
-	p.mapExtracts = append(p.mapExtracts, uncachedExtracts...)
-	p.nextActiveState = wikiMapActiveSnapshot{Chunks: make(map[string]wikiMapActiveChunk, len(versions))}
-	currentChunkIDs := make(map[string]struct{}, len(versions))
-	for _, version := range versions {
-		currentChunkIDs[version.chunk.ID] = struct{}{}
-		extract := extracts[version.index]
-		p.nextActiveState.Chunks[version.chunk.ID] = wikiMapActiveChunk{Key: version.key, Extract: extract}
-		previous, existed := p.previousActiveState.Chunks[version.chunk.ID]
-		if !existed || previous.Key != version.key {
+		current := wikiMapActiveChunk{Key: versions[i].key, Position: i, Extract: extract}
+		p.nextActiveState.Chunks[chunk.ID] = current
+		previous, existed := p.previousActiveState.Chunks[chunk.ID]
+		if !existed || previous.Key != current.Key || previous.Position != current.Position ||
+			!reflect.DeepEqual(previous.Extract, current.Extract) {
 			p.mapChanged = true
 			p.addAffectedExtractTerms(previous.Extract)
 			p.addAffectedExtractTerms(extract)
 		}
 	}
 	for chunkID, previous := range p.previousActiveState.Chunks {
-		if _, active := currentChunkIDs[chunkID]; active {
+		if _, active := p.nextActiveState.Chunks[chunkID]; active {
 			continue
 		}
 		p.mapChanged = true
 		p.addAffectedExtractTerms(previous.Extract)
 	}
-	if len(uncacheable) > 0 {
+	p.mapExtracts = append(p.mapExtracts, uncacheableExtracts...)
+	// Retain the terms needed to retract ID-less evidence when it disappears.
+	// These are reconciliation hints and never participate in cache lookups.
+	if len(uncacheableExtracts) > 0 || len(p.previousActiveState.UncacheableTerms) > 0 {
 		p.mapChanged = true
-		for _, extract := range uncachedExtracts {
-			p.addAffectedExtractTerms(extract)
+		terms := make(map[string]struct{})
+		for _, extract := range uncacheableExtracts {
+			addWikiExtractTerms(terms, extract)
+		}
+		p.nextActiveState.UncacheableTerms = sortedStringSet(terms)
+		if p.affectedTerms == nil {
+			p.affectedTerms = make(map[string]struct{})
+		}
+		for term := range terms {
+			p.affectedTerms[term] = struct{}{}
+		}
+		for _, term := range p.previousActiveState.UncacheableTerms {
+			p.affectedTerms[term] = struct{}{}
 		}
 	}
-	return nil
 }
 
 func wikiExtractHasContent(extract wikiExtract) bool {

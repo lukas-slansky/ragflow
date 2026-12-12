@@ -686,6 +686,16 @@ A synchronous **PaddleOCR.local** service returns its response only when parsing
 
 For non-streaming OpenAI-compatible responses, the compiler recognizes the `stop` and `length` finish reasons. A JSON compilation request that ends with `length` fails without retrying the same request or accepting repaired partial JSON. Missing or unrecognized finish reasons retain the existing JSON handling, so a provider must report `length` for this check to detect truncation. Verify that the inference server actually returns that reason; server-side truncation logs alone do not establish the response metadata.
 
+### How can I make Wiki MAP requests smaller?
+
+Set `KNOWLEDGE_COMPILER_WIKI_MAP_BATCH_TOKENS` in the RAGFlow server environment. Each Wiki compilation reads it once for MAP. The default is `2048`. Try `1024` or `512` for smaller batches. The accepted range is `1` through `8192` inclusive. Unset, blank, malformed, zero, negative, and out-of-range values all use the default.
+
+This setting targets estimated source-text tokens per batch. The complete prompt also contains instructions and source labels, generated output has separate limits, and oversized individual chunks are sent intact. Check the MAP batch diagnostics for the effective target and oversized chunks. Smaller batches can increase the number of requests and give the model less cross-chunk context.
+
+The batch-aware extraction cache has a one-time cold-cache cost at upgrade, including at the default budget. Historical rows are retained. The next successful compile reconciles against the existing active snapshot. Changing the budget uses a separate set of extraction keys. Returning to a previous budget can reuse matching ordered batches while still reconciling with the latest active snapshot. Chunks without stable IDs are always extracted again.
+
+If some cache rows for a batch are missing, MAP reruns the same ordered batch and fills only those rows. The keys identify the batch input. A refill can combine extracts from different responses to that input, so claims, cross-chunk relationships, and entity names or aliases can differ from what a single response would produce.
+
 ---
 
 ### How do I use Ollama with RAGFlow for local LLM inference?

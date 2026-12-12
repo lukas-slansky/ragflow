@@ -76,11 +76,19 @@ func runBatches(ctx context.Context, jobs []func() error) error {
 	return nil
 }
 
-// wikiMapTokenBudget is the input-token budget per MAP extraction batch. It is
-// intentionally well below the chat model's context window so the LLM has
-// generous room to emit the entity/concept/claim/relation/topic JSON without
-// hitting the output-token limit and truncating the payload.
-const wikiMapTokenBudget = 2048
+const (
+	wikiMapBatchTokensEnv     = "KNOWLEDGE_COMPILER_WIKI_MAP_BATCH_TOKENS"
+	defaultWikiMapBatchTokens = 2048
+	maxWikiMapBatchTokens     = 8192
+)
+
+func getWikiMapBatchTokens() int {
+	budget := appcommon.GetEnvInt(wikiMapBatchTokensEnv, defaultWikiMapBatchTokens)
+	if budget <= 0 || budget > maxWikiMapBatchTokens {
+		return defaultWikiMapBatchTokens
+	}
+	return budget
+}
 
 const wikiRefineProgressStep = 5
 
@@ -126,13 +134,15 @@ type wikiExtract struct {
 }
 
 type wikiMapActiveSnapshot struct {
-	Chunks map[string]wikiMapActiveChunk `json:"chunks"`
-	Plan   []wikiPlanPage                `json:"plan"`
+	Chunks           map[string]wikiMapActiveChunk `json:"chunks"`
+	Plan             []wikiPlanPage                `json:"plan"`
+	UncacheableTerms []string                      `json:"uncacheable_terms,omitempty"`
 }
 
 type wikiMapActiveChunk struct {
-	Key     string      `json:"key"`
-	Extract wikiExtract `json:"extract"`
+	Key      string      `json:"key"`
+	Extract  wikiExtract `json:"extract"`
+	Position int         `json:"position,omitempty"`
 }
 
 type wikiEntity struct {
@@ -346,6 +356,9 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 	}
 	if p.pendingActiveState != nil {
 		out.WikiActiveStates = append(out.WikiActiveStates, *p.pendingActiveState)
+	}
+	if err := ctx.Err(); err != nil {
+		return common.Outputs{}, err
 	}
 	return out, nil
 }
@@ -597,22 +610,18 @@ func pageResultsDebug(pages []wikiPageResult) []string {
 }
 
 func (p *wikiPipeline) runMap() error {
+	budget := getWikiMapBatchTokens()
 	if p.deps.WikiMapVersions != nil && versionedMapEnabledForRun(p.tenantID, p.datasetID) {
-		err := p.runVersionedMap()
+		err := p.runVersionedMap(budget)
 		for i := range p.mapExtracts {
 			p.mapExtracts[i].Mode = p.wikiMode()
 		}
 		return err
 	}
-	// Keep each batch small enough that the LLM's entity/relation JSON output
-	// for the batch stays well under the model's output-token limit. 2048 input
-	// tokens per batch (was a hard-coded 4096) leaves generous headroom for the
-	// extraction payload; oversize batches caused truncated, unparseable JSON
-	// (unexpected end of JSON input) on the real pipeline.
-	batches, counts := common.PackBatchesWithTokenCounts(p.inputs.Chunks, wikiMapTokenBudget, p.deps.Tokenizer)
+	batches, counts := common.PackBatchesWithTokenCounts(p.inputs.Chunks, budget, p.deps.Tokenizer)
 	runID := common.NewDiagnosticID()
-	logMapCache(runID, false, 0, 0, len(p.inputs.Chunks))
-	extracts, err := runMapBatches(p.ctx, batches, p.deps.Progress.Sub(0, 6), mapBatchGroup{runID, "non_versioned", counts}, p.mapBatch)
+	logMapCache(runID, false, budget, 0, 0, len(p.inputs.Chunks))
+	extracts, err := runMapBatches(p.ctx, batches, p.deps.Progress.Sub(0, 6), mapBatchGroup{runID, "non_versioned", budget, counts}, p.mapBatch)
 	if err != nil {
 		return err
 	}
@@ -633,12 +642,13 @@ func (p *wikiPipeline) wikiMode() string {
 type mapBatchGroup struct {
 	runID       uint64
 	name        string
+	budget      int
 	tokenCounts []int
 }
 
-func logMapCache(runID uint64, enabled bool, hits, misses, uncacheable int) {
+func logMapCache(runID uint64, enabled bool, budget, hits, misses, uncacheable int) {
 	appcommon.Info("wiki: MAP cache lookup",
-		zap.Uint64("map_run_id", runID), zap.Bool("cache_enabled", enabled),
+		zap.Uint64("map_run_id", runID), zap.Bool("cache_enabled", enabled), zap.Int("packing_budget", budget),
 		zap.Int("cache_hits", hits), zap.Int("cache_misses", misses), zap.Int("uncacheable_chunks", uncacheable))
 }
 
@@ -666,7 +676,7 @@ func runMapBatches(
 					zap.Uint64("map_run_id", group.runID), zap.Uint64("batch_id", batchID),
 					zap.String("batch_group", group.name), zap.Int("batch_index", i+1), zap.Int("batch_total", len(batches)),
 					zap.Int("source_chunks", len(batch)), zap.Int("estimated_source_tokens", group.tokenCounts[i]),
-					zap.Int("packing_budget", wikiMapTokenBudget), zap.Bool("oversized_chunk", group.tokenCounts[i] > wikiMapTokenBudget),
+					zap.Int("packing_budget", group.budget), zap.Bool("oversized_chunk", group.tokenCounts[i] > group.budget),
 					zap.Duration("duration", duration), zap.String("outcome", common.DiagnosticOutcome(ctx, err)))
 			}()
 			if err := ctx.Err(); err != nil {

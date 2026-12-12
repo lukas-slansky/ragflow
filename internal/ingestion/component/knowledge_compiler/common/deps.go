@@ -187,9 +187,9 @@ type WikiPageCooccurrenceStore interface {
 	FindPagesBySourceChunks(ctx context.Context, tenantID, datasetID string, chunkIDs []string, k int) ([]WikiPageCandidate, error)
 }
 
-// WikiMapVersion identifies one immutable MAP extraction for a source chunk
-// version. Key is a deterministic digest over the remaining identity fields;
-// Payload is the variant-owned JSON representation of the extraction.
+// WikiMapVersion identifies one immutable MAP extraction for a source chunk.
+// Key is a variant-owned digest of the extraction inputs. Payload is the
+// variant-owned JSON representation of the extraction.
 type WikiMapVersion struct {
 	Key                 string
 	TenantID            string

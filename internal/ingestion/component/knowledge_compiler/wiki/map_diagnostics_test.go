@@ -28,6 +28,8 @@ func (c mapDiagnosticChat) Chat(ctx context.Context, _ common.ChatRequest) (*com
 }
 
 func TestWikiMapDiagnostics(t *testing.T) {
+	t.Setenv(wikiMapBatchTokensEnv, "512")
+	const budget = 512
 	core, logs := observer.New(zap.DebugLevel)
 	previous := appcommon.Logger
 	appcommon.Logger = zap.New(core)
@@ -52,7 +54,7 @@ func TestWikiMapDiagnostics(t *testing.T) {
 		}
 		return nil
 	})
-	oversized := common.Chunk{ID: "private-chunk", Text: strings.Repeat("x", wikiMapTokenBudget*4+1)}
+	oversized := common.Chunk{ID: "private-chunk", Text: strings.Repeat("x", budget*4+1)}
 	short := common.Chunk{Text: "private-source"}
 	p := wikiPipeline{
 		ctx: t.Context(), docID: "private-doc", tenantID: "private-tenant", datasetID: "private-dataset",
@@ -83,7 +85,7 @@ func TestWikiMapDiagnostics(t *testing.T) {
 		fields := entry.ContextMap()
 		id := fields["batch_id"]
 		if id == nil || seen[id] || fields["batch_total"] != int64(2) ||
-			fields["packing_budget"] != int64(wikiMapTokenBudget) || fields["outcome"] != "success" ||
+			fields["packing_budget"] != int64(budget) || fields["outcome"] != "success" ||
 			fields["source_chunks"] != int64(1) ||
 			fields["oversized_chunk"] != (fields["batch_index"] == int64(1)) {
 			t.Fatalf("unexpected batch: %v", fields)
@@ -91,7 +93,7 @@ func TestWikiMapDiagnostics(t *testing.T) {
 		seen[id] = true
 		wantTokens := int64(common.EstimateTokens(short.Text))
 		if fields["batch_index"] == int64(1) {
-			wantTokens = wikiMapTokenBudget + 1
+			wantTokens = budget + 1
 		}
 		if fields["estimated_source_tokens"] != wantTokens {
 			t.Fatalf("unexpected source token count: %v", fields)
@@ -110,12 +112,12 @@ func TestWikiMapDiagnostics(t *testing.T) {
 	p.deps.WikiMapVersions = &memoryWikiMapVersionStore{}
 	p.deps.Chat = mapDiagnosticChat{}
 	p.inputs.Chunks = []common.Chunk{oversized}
-	if err := p.runVersionedMap(); err != nil {
+	if err := p.runVersionedMap(budget); err != nil {
 		t.Fatal(err)
 	}
 	logs.TakeAll()
 	p.inputs.Chunks = append(p.inputs.Chunks, common.Chunk{ID: "new-chunk", Text: "new"}, short)
-	if err := p.runVersionedMap(); err != nil {
+	if err := p.runVersionedMap(budget); err != nil {
 		t.Fatal(err)
 	}
 	cache := logs.FilterMessage("wiki: MAP cache lookup").All()
@@ -123,13 +125,14 @@ func TestWikiMapDiagnostics(t *testing.T) {
 		t.Fatalf("cache events=%d", len(cache))
 	}
 	fields := cache[0].ContextMap()
-	if fields["cache_hits"] != int64(1) || fields["cache_misses"] != int64(1) || fields["uncacheable_chunks"] != int64(1) {
+	if fields["packing_budget"] != int64(budget) || fields["cache_hits"] != int64(1) ||
+		fields["cache_misses"] != int64(1) || fields["uncacheable_chunks"] != int64(1) {
 		t.Fatalf("unexpected cache counts: %v", fields)
 	}
 	groups := map[any]bool{"cache_miss": true, "uncacheable": true}
 	for _, entry := range logs.FilterMessage("wiki: MAP batch finished").All() {
 		batch := entry.ContextMap()
-		if batch["map_run_id"] != fields["map_run_id"] || !groups[batch["batch_group"]] {
+		if batch["map_run_id"] != fields["map_run_id"] || !groups[batch["batch_group"]] || batch["packing_budget"] != int64(budget) {
 			t.Fatalf("unexpected batch: %v", batch)
 		}
 		delete(groups, batch["batch_group"])

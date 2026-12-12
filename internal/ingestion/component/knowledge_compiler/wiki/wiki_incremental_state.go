@@ -30,10 +30,14 @@ func (p *wikiPipeline) addAffectedExtractTerms(extract wikiExtract) {
 	if p.affectedTerms == nil {
 		p.affectedTerms = make(map[string]struct{})
 	}
+	addWikiExtractTerms(p.affectedTerms, extract)
+}
+
+func addWikiExtractTerms(terms map[string]struct{}, extract wikiExtract) {
 	add := func(value string) {
 		value = normalizedWikiTerm(value)
 		if value != "" {
-			p.affectedTerms[value] = struct{}{}
+			terms[value] = struct{}{}
 		}
 	}
 	for _, entity := range extract.Entities {
@@ -62,7 +66,7 @@ func (p *wikiPipeline) selectAffectedPages(current []wikiPlanPage) {
 	if p.affectedPageSlugs == nil {
 		p.affectedPageSlugs = make(map[string]struct{})
 	}
-	if !p.incremental || len(p.previousActiveState.Chunks) == 0 {
+	if !p.incremental || (len(p.previousActiveState.Chunks) == 0 && len(p.previousActiveState.Plan) == 0) {
 		for _, page := range current {
 			if page.Slug != "" {
 				p.affectedPageSlugs[page.Slug] = struct{}{}
