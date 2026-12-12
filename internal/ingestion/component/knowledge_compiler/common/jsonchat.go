@@ -3,6 +3,7 @@ package common
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"regexp"
@@ -96,7 +97,8 @@ func genJSON(ctx context.Context, chat ChatInvoker, req ChatRequest, unmarshalFn
 		if err != nil {
 			// Permanent chat errors (auth, unknown model, context-length,
 			// cancelled ctx) cannot succeed on a retry; escape immediately.
-			if !common.IsTransientError(err) {
+			var lengthErr *OutputLengthError
+			if errors.As(err, &lengthErr) || !common.IsTransientError(err) {
 				if message, ok := failureReporter.FailureMessage(attempt+1, maxRetries+1, 0, err, true); ok {
 					runtime.ReportProgressMessage(ctx, "Compiler", message)
 				}
@@ -106,6 +108,9 @@ func genJSON(ctx context.Context, chat ChatInvoker, req ChatRequest, unmarshalFn
 			// with a fresh LLM call.
 			lastErr = err
 		} else {
+			if resp != nil && resp.FinishReason == "length" {
+				return nil, &OutputLengthError{}
+			}
 			if repaired, repairErr := RepairJSONText(resp.Content); repairErr == nil {
 				if m, unmarshalErr := unmarshalFn(repaired); unmarshalErr == nil {
 					if message, ok := failureReporter.RecoveryMessage(attempt + 1); ok {

@@ -19,6 +19,7 @@ package task
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -945,9 +946,13 @@ func (c *kcChatInvoker) Chat(ctx context.Context, req kc.ChatRequest) (*kc.ChatR
 					defer finishIO()
 					return chatModel.ChatWithMessages(attemptCtx, msgs, config, nil)
 				}()
+				var emptyLength *models.EmptyLengthResponseError
+				if req.JSONMode && ((r != nil && r.FinishReason == models.FinishReasonLength) || errors.As(err, &emptyLength)) {
+					err = &kc.OutputLengthError{}
+				}
 				if err != nil {
 					if !req.DisableRetry {
-						final := !appcommon.IsTransientError(err) || attempt > kcChatRetryMax
+						final := !compilerChatCanRetry(err) || attempt > kcChatRetryMax
 						delay := kcChatRetryDelay
 						if final {
 							delay = 0
@@ -969,9 +974,9 @@ func (c *kcChatInvoker) Chat(ctx context.Context, req kc.ChatRequest) (*kc.ChatR
 			if req.DisableRetry {
 				return call()
 			}
-			return appcommon.RetryWithBackoff(ctx, kcChatRetryMax, kcChatRetryDelay, call, appcommon.IsTransientError)
+			return appcommon.RetryWithBackoff(ctx, kcChatRetryMax, kcChatRetryDelay, call, compilerChatCanRetry)
 		}, func(m *models.ChatModel) string { return m.ModelID },
-		service.AuxChatFailoverCanRetry)
+		compilerChatFailoverCanRetry)
 	if err != nil {
 		return nil, err
 	}
@@ -979,7 +984,21 @@ func (c *kcChatInvoker) Chat(ctx context.Context, req kc.ChatRequest) (*kc.ChatR
 	if resp != nil && resp.Answer != nil {
 		content = *resp.Answer
 	}
-	return &kc.ChatResponse{Content: content}, nil
+	finishReason := ""
+	if resp != nil {
+		finishReason = string(resp.FinishReason)
+	}
+	return &kc.ChatResponse{Content: content, FinishReason: finishReason}, nil
+}
+
+func compilerChatCanRetry(err error) bool {
+	var lengthErr *kc.OutputLengthError
+	return !errors.As(err, &lengthErr) && appcommon.IsTransientError(err)
+}
+
+func compilerChatFailoverCanRetry(err error) bool {
+	var lengthErr *kc.OutputLengthError
+	return !errors.As(err, &lengthErr) && service.AuxChatFailoverCanRetry(err)
 }
 
 // chatConfigForRequest maps the compiler's per-call settings onto the provider

@@ -110,7 +110,15 @@ func (c chatSettingsInvoker) Chat(ctx context.Context, req ChatRequest) (*ChatRe
 
 // ChatResponse holds the LLM's text answer.
 type ChatResponse struct {
-	Content string
+	Content      string
+	FinishReason string
+}
+
+// OutputLengthError indicates that a compiler JSON response was truncated.
+type OutputLengthError struct{}
+
+func (*OutputLengthError) Error() string {
+	return "knowledge_compiler: model response ended at the output length limit"
 }
 
 // ChatInvoker dispatches a single LLM chat call. The production path routes

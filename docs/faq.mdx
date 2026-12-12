@@ -684,6 +684,8 @@ A synchronous **PaddleOCR.local** service returns its response only when parsing
 
 `LLM_HTTP_RESPONSE_HEADER_TIMEOUT` defaults to `20m` and accepts a positive Go duration; unset, invalid, zero, and negative values use the default. It also affects other provider calls using the shared HTTP clients. Earlier caller deadlines and cancellation still apply, and other providers can impose their own shorter limits. Retries are bounded separately, so a compilation can take longer than the per-attempt timeout.
 
+For non-streaming OpenAI-compatible responses, the compiler recognizes the `stop` and `length` finish reasons. A JSON compilation request that ends with `length` fails without retrying the same request or accepting repaired partial JSON. Missing or unrecognized finish reasons retain the existing JSON handling, so a provider must report `length` for this check to detect truncation. Verify that the inference server actually returns that reason; server-side truncation logs alone do not establish the response metadata.
+
 ---
 
 ### How do I use Ollama with RAGFlow for local LLM inference?

@@ -47,8 +47,23 @@ func HandleNonStreamingResponse(ctx context.Context, body []byte, modelUsage *co
 
 	// Extract content / reasoning_content / tool_calls.
 	content, reasonContent, toolCalls := extractContentAndChoices(result)
+	var finishReason FinishReason
+	if choices, ok := result["choices"].([]any); ok && len(choices) > 0 {
+		if choice, ok := choices[0].(map[string]any); ok {
+			reason, _ := choice["finish_reason"].(string)
+			switch reason {
+			case "stop":
+				finishReason = FinishReasonStop
+			case "length":
+				finishReason = FinishReasonLength
+			}
+		}
+	}
 
 	if content == nil && len(toolCalls) == 0 {
+		if finishReason == FinishReasonLength {
+			return nil, &EmptyLengthResponseError{}
+		}
 		return nil, fmt.Errorf("no choices in response")
 	}
 
@@ -71,6 +86,7 @@ func HandleNonStreamingResponse(ctx context.Context, body []byte, modelUsage *co
 		ReasonContent: reasonContent,
 		ToolCalls:     toolCalls,
 		Usage:         usage,
+		FinishReason:  finishReason,
 	}, nil
 }
 

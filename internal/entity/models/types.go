@@ -87,7 +87,22 @@ type ChatResponse struct {
 	ReasonContent *string                  `json:"reason_content"`
 	ToolCalls     []map[string]interface{} `json:"tool_calls,omitempty"`
 	Usage         *TokenUsage              `json:"usage,omitempty"`
+	FinishReason  FinishReason             `json:"-"`
 }
+
+// FinishReason is a normalized non-streaming completion reason.
+type FinishReason string
+
+const (
+	FinishReasonStop   FinishReason = "stop"
+	FinishReasonLength FinishReason = "length"
+)
+
+// EmptyLengthResponseError preserves a length finish reason when a provider
+// returns no content. Its message matches the existing empty-response error.
+type EmptyLengthResponseError struct{}
+
+func (*EmptyLengthResponseError) Error() string { return "no choices in response" }
 
 // TokenUsage holds token usage split for one LLM call. Consumed by
 // LLMBundle for accurate Langfuse reporting and run aggregation.

@@ -18,6 +18,7 @@ package wiki
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -446,5 +447,28 @@ func TestWikiMapFingerprintPreservesGlobalLanguage(t *testing.T) {
 	}
 	if fingerprints["Chinese"] == fingerprints["zh"] {
 		t.Fatal("distinct global rules share a MAP cache identity")
+	}
+}
+
+type lengthStoppedWikiChat struct{ calls int }
+
+func (c *lengthStoppedWikiChat) Chat(context.Context, common.ChatRequest) (*common.ChatResponse, error) {
+	c.calls++
+	return &common.ChatResponse{Content: `{"claims":[]}`, FinishReason: "length"}, nil
+}
+
+func TestVersionedMapDoesNotCacheLengthStoppedResponse(t *testing.T) {
+	chat := &lengthStoppedWikiChat{}
+	store := &memoryWikiMapVersionStore{}
+	p := &wikiPipeline{
+		ctx: t.Context(), deps: common.Deps{Chat: chat, WikiMapVersions: store},
+		param:  common.Param{TemplateID: "template"},
+		inputs: common.Inputs{Chunks: []common.Chunk{{ID: "chunk", Text: "source"}}},
+		docID:  "document", tenantID: "tenant", datasetID: "dataset", llmID: "model",
+	}
+	err := p.runVersionedMap()
+	var lengthErr *common.OutputLengthError
+	if !errors.As(err, &lengthErr) || chat.calls != 1 || len(store.payloads) != 0 || len(p.mapExtracts) != 0 {
+		t.Fatalf("err=%v calls=%d cached=%d extracts=%d", err, chat.calls, len(store.payloads), len(p.mapExtracts))
 	}
 }
