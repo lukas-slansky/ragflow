@@ -74,12 +74,13 @@ func materializeInlineVisionImage(raw string) (*visionImage, error) {
 	} else if strings.HasPrefix(strings.ToLower(raw), "data:") {
 		return materialized, nil
 	}
-	format, err := inspectVisionImagePayload(payload)
+	format, dimensions, err := inspectVisionImagePayload(payload)
 	if err != nil {
 		materialized.VLMDataValidated = false
 		return materialized, nil
 	}
 	materialized.VLMDataValidated = true
+	materialized.Dimensions = dimensions
 	if strings.ContainsAny(payload, "\r\n \t") {
 		if data, decodeErr := decodeVisionPayload(payload); decodeErr == nil {
 			payload = base64.StdEncoding.EncodeToString(data)
@@ -97,9 +98,9 @@ func materializeInlineVisionImage(raw string) (*visionImage, error) {
 	return materialized, nil
 }
 
-func inspectVisionImagePayload(payload string) (string, error) {
+func inspectVisionImagePayload(payload string) (string, image.Point, error) {
 	if payload == "" || len(payload) > maxVLMEncodedBytes {
-		return "", fmt.Errorf("vision image: encoded payload exceeds limit")
+		return "", image.Point{}, fmt.Errorf("vision image: encoded payload exceeds limit")
 	}
 	for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding} {
 		decoder := base64.NewDecoder(encoding, &visionPayloadReader{source: payload})
@@ -108,14 +109,14 @@ func inspectVisionImagePayload(payload string) (string, error) {
 			continue
 		}
 		if config.Width <= 0 || config.Height <= 0 {
-			return "", fmt.Errorf("vision image: image has invalid dimensions %dx%d", config.Width, config.Height)
+			return "", image.Point{}, fmt.Errorf("vision image: image has invalid dimensions %dx%d", config.Width, config.Height)
 		}
 		if err := parserlib.CheckImageRasterLimit(config.Width, config.Height); err != nil {
-			return "", fmt.Errorf("vision image: %w", err)
+			return "", image.Point{}, fmt.Errorf("vision image: %w", err)
 		}
-		return format, nil
+		return format, image.Pt(config.Width, config.Height), nil
 	}
-	return "", fmt.Errorf("vision image: invalid image payload")
+	return "", image.Point{}, fmt.Errorf("vision image: invalid image payload")
 }
 
 func decodeVisionPayload(raw string) ([]byte, error) {
@@ -173,19 +174,6 @@ func (r *visionPayloadReader) Read(dst []byte) (int, error) {
 	return 0, nil
 }
 
-func imageWithinVisionLimits(img image.Image) bool {
-	if img == nil {
-		return false
-	}
-	bounds := img.Bounds()
-	width, height := bounds.Dx(), bounds.Dy()
-	if width <= 0 || height <= 0 {
-		return false
-	}
-	// Edge is unbounded (mirrors ); only the opt-in raster-byte ceiling applies
-	return parserlib.CheckImageRasterLimit(width, height) == nil
-}
-
 func imageMIMEForFormat(format string) string {
 	switch strings.ToLower(format) {
 	case "jpeg":
@@ -205,19 +193,20 @@ func imageMIMEForFormat(format string) string {
 	}
 }
 
-func encodeVisionRaster(img image.Image) (string, error) {
+func encodeVisionRaster(img image.Image) (string, image.Point, error) {
 	if img == nil {
-		return "", nil
+		return "", image.Point{}, nil
 	}
-	if !imageWithinVisionLimits(img) {
-		return "", fmt.Errorf("vision image: raster dimensions exceed limits")
+	dimensions := img.Bounds().Size()
+	if dimensions.X <= 0 || dimensions.Y <= 0 || parserlib.CheckImageRasterLimit(dimensions.X, dimensions.Y) != nil {
+		return "", image.Point{}, fmt.Errorf("vision image: raster dimensions exceed limits")
 	}
 	var encoded bytes.Buffer
 	if err := png.Encode(&encoded, img); err != nil {
-		return "", fmt.Errorf("vision image: encode raster: %w", err)
+		return "", image.Point{}, fmt.Errorf("vision image: encode raster: %w", err)
 	}
 	if encoded.Len() > maxVisionImageBytes {
-		return "", fmt.Errorf("vision image: encoded raster exceeds %d bytes", maxVisionImageBytes)
+		return "", image.Point{}, fmt.Errorf("vision image: encoded raster exceeds %d bytes", maxVisionImageBytes)
 	}
-	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(encoded.Bytes()), nil
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(encoded.Bytes()), dimensions, nil
 }

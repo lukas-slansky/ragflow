@@ -185,6 +185,7 @@ type visionImageCropper interface {
 
 type visionImage struct {
 	Raster           image.Image
+	Dimensions       image.Point
 	VLMData          string
 	VLMDataValidated bool
 }
@@ -410,7 +411,7 @@ func maybeDispatchVisionEnhancement(
 				return
 			}
 			if ctx.Err() == nil && vlmReady && resource.VLMData == "" && resource.Raster != nil {
-				resource.VLMData, err = encodeVisionRaster(resource.Raster)
+				resource.VLMData, resource.Dimensions, err = encodeVisionRaster(resource.Raster)
 				if err != nil {
 					resource.VLMData = ""
 					failures[slot] = fmt.Sprintf("image encoding failed: %v", err)
@@ -439,7 +440,7 @@ func maybeDispatchVisionEnhancement(
 			continue
 		}
 		wg.Add(1)
-		go func(slot int, imageData string) {
+		go func(slot int, imageData string, traceItem modelModule.ParserVisionTrace) {
 			defer wg.Done()
 			defer releaseSlot()
 			defer func() {
@@ -454,7 +455,7 @@ func maybeDispatchVisionEnhancement(
 				failures[slot] = "could not build a VLM request"
 				return
 			}
-			resp, ierr := visionChatWithFailover(ctx, db, tenantID, vision.modelID, messages, visionChatInvoker, &seed)
+			resp, ierr := visionChatWithFailover(ctx, db, tenantID, vision.modelID, messages, visionChatInvoker, &seed, traceItem)
 			if ierr != nil {
 				failures[slot] = fmt.Sprintf("VLM request failed: %v", ierr)
 				return
@@ -463,7 +464,7 @@ func maybeDispatchVisionEnhancement(
 			if strings.TrimSpace(descriptions[slot]) == "" {
 				failures[slot] = "VLM returned an empty description"
 			}
-		}(slot, resource.VLMData)
+		}(slot, resource.VLMData, parserVisionTraceItem(ctx, inputs, itemIdx, resource.Dimensions))
 	}
 	if err := cropper.Close(); err != nil {
 		dispatched.Warnings = append(dispatched.Warnings, fmt.Sprintf("vision enhancement cleanup failed: %v", err))
@@ -645,6 +646,7 @@ func visionChatWithFailover(
 	messages []modelModule.Message,
 	invoker func(context.Context, modelModule.ModelDriver, string, []modelModule.Message, *modelModule.APIConfig) (*modelModule.ChatResponse, error),
 	seed *visionModelSeed,
+	traceItem modelModule.ParserVisionTrace,
 ) (*modelModule.ChatResponse, error) {
 	type visionTarget struct {
 		driver    modelModule.ModelDriver
@@ -691,6 +693,7 @@ func visionChatWithFailover(
 	}
 	var target *visionTarget
 	var resp *modelModule.ChatResponse
+	var attempt uint64
 	err := dao.InvokeWithGroupFailover(ctx, db, tenantID, entity.ModelTypeImage2Text, modelRef,
 		resolveTarget,
 		func(ctx context.Context) (*visionTarget, error) {
@@ -700,7 +703,11 @@ func visionChatWithFailover(
 		},
 		func(ctx context.Context, t *visionTarget) error {
 			target = t
+			attempt++
+			ctx, finishTrace := modelModule.WithParserVisionTrace(ctx, "vision_figure", attempt, traceItem,
+				modelModule.NewChatModel(t.driver, &t.modelName, t.apiConfig))
 			r, invErr := invoker(ctx, t.driver, t.modelName, messages, t.apiConfig)
+			finishTrace(invErr)
 			if invErr == nil {
 				resp = r
 			}

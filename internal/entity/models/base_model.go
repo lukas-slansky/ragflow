@@ -272,8 +272,8 @@ func (b *BaseModel) doRequest(ctx context.Context, url string, apiConfig *APICon
 	var body []byte
 	var status int
 	outcome := "transport_error"
-	if capture := beginCompilerTraceDispatch(req, apiConfig); capture != nil {
-		defer func() { capture(body, status, outcome) }()
+	if capture := beginCompilerTraceDispatch(req, apiConfig, reqBody); capture != nil {
+		defer func() { capture(body, status, outcome, err) }()
 	}
 	resp, err := b.httpClient.Do(req)
 	if err != nil {

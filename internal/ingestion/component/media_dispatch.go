@@ -38,6 +38,7 @@ import (
 	imageparser "ragflow/internal/deepdoc/parser/image"
 	"ragflow/internal/entity"
 	modelModule "ragflow/internal/entity/models"
+	"ragflow/internal/ingestion/component/globals"
 	"ragflow/internal/ingestion/component/progress"
 	"ragflow/internal/ingestion/component/schema"
 	"ragflow/internal/parser/media"
@@ -133,6 +134,7 @@ func maybeDispatchImage(
 	var text string
 	var ocrErr error
 	var blocks []imageparser.Block
+	var imageDimensions image.Point
 	var rasterizedMIME string
 	var rasterizedData []byte
 	var svgTranscodeErr error
@@ -160,17 +162,18 @@ func maybeDispatchImage(
 		if len(rasterizedData) > 0 && useOCR && strings.TrimSpace(text) == "" {
 			var img image.Image
 			if ocrModelID == "" {
-				img, ocrErr = decodeDispatchImage(rasterizedData, true)
+				img, imageDimensions, ocrErr = decodeDispatchImage(rasterizedData, true)
 			}
 			if ocrErr == nil {
 				text, blocks, ocrErr = runImageOCR(ctx, db, ocrModelID, inputs, img, rasterizedData, release)
 			}
 		}
 	} else {
-		img, err := decodeDispatchImage(binary, useOCR && ocrModelID == "")
+		img, dimensions, err := decodeDispatchImage(binary, useOCR && ocrModelID == "")
 		if err != nil {
 			return parser.ParseResult{}, true, err
 		}
+		imageDimensions = dimensions
 		if useOCR {
 			text, blocks, ocrErr = runImageOCR(ctx, db, ocrModelID, inputs, img, binary, release)
 		}
@@ -232,7 +235,7 @@ func maybeDispatchImage(
 		if !hasOCRFlag && !useOCR {
 			imageVision.modelID = method
 		}
-		description, warnings := describeImage(ctx, db, imageData, getStringOr(inputs, "tenant_id", ""), setup, inputs, imageVision)
+		description, warnings := describeImage(ctx, db, imageData, getStringOr(inputs, "tenant_id", ""), setup, inputs, imageVision, imageDimensions)
 		parsed.Warnings = append(parsed.Warnings, warnings...)
 		if description != "" {
 			if hasTables {
@@ -293,29 +296,30 @@ func runImageOCR(
 
 // decodeDispatchImage validates dimensions and raster limits for all image
 // sources, decoding pixels only when local DeepDoc OCR needs them.
-func decodeDispatchImage(data []byte, decodeRaster bool) (image.Image, error) {
+func decodeDispatchImage(data []byte, decodeRaster bool) (image.Image, image.Point, error) {
 	config, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
-		return nil, fmt.Errorf("parser: decode image: %w", err)
+		return nil, image.Point{}, fmt.Errorf("parser: decode image: %w", err)
 	}
 	if config.Width <= 0 || config.Height <= 0 {
-		return nil, fmt.Errorf("parser: image has invalid dimensions %dx%d", config.Width, config.Height)
+		return nil, image.Point{}, fmt.Errorf("parser: image has invalid dimensions %dx%d", config.Width, config.Height)
 	}
 	// Length/width are unbounded (mirrors ); the decoded
 	// raster byte ceiling is opt-in via RAGFLOW_IMAGE_RASTER_MAX_BYTES (0 =
 	// unlimited).
 	if err := parser.CheckImageRasterLimit(config.Width, config.Height); err != nil {
-		return nil, fmt.Errorf("parser: %w", err)
+		return nil, image.Point{}, fmt.Errorf("parser: %w", err)
 	}
+	dimensions := image.Pt(config.Width, config.Height)
 	// VLM and PaddleOCR consume the original bytes; only DeepDoc needs a raster.
 	if !decodeRaster {
-		return nil, nil
+		return nil, dimensions, nil
 	}
 	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
-		return nil, fmt.Errorf("parser: decode image: %w", err)
+		return nil, dimensions, fmt.Errorf("parser: decode image: %w", err)
 	}
-	return img, nil
+	return img, dimensions, nil
 }
 
 // imageBlockText is the flat OCR text used by the single-image fallback and
@@ -384,6 +388,20 @@ func encodeMediaImage(img image.Image) string {
 	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
 }
 
+func parserVisionTraceItem(ctx context.Context, inputs map[string]any, item int, dimensions image.Point) modelModule.ParserVisionTrace {
+	trace := modelModule.ParserVisionTrace{
+		TaskID:      globals.TaskID(ctx),
+		DocID:       globals.GlobalOrInput(ctx, inputs, "doc_id", ""),
+		Item:        item,
+		ImageWidth:  dimensions.X,
+		ImageHeight: dimensions.Y,
+	}
+	if state, err := agentruntime.GetStateFromContext(ctx); err == nil && state != nil {
+		trace.RunID = state.RunID
+	}
+	return trace
+}
+
 func describeImage(
 	ctx context.Context,
 	db *gorm.DB,
@@ -392,6 +410,7 @@ func describeImage(
 	setup schema.ParserSetup,
 	inputs map[string]any,
 	vision visionSettings,
+	dimensions image.Point,
 ) (string, []string) {
 	// --- Optional VLM description ---
 	// An explicit enhancement language wins; otherwise captions follow the
@@ -467,6 +486,8 @@ func describeImage(
 	visionFlag := true
 	var target *imageVisionTarget
 	var resp *modelModule.ChatResponse
+	var attempt uint64
+	traceItem := parserVisionTraceItem(ctx, inputs, 0, dimensions)
 	err := dao.InvokeWithGroupFailover(ctx, db, tenantID, entity.ModelTypeImage2Text, modelRef,
 		func(ctx context.Context) (*imageVisionTarget, error) {
 			target = nil
@@ -475,9 +496,12 @@ func describeImage(
 		func(ctx context.Context, t *imageVisionTarget) error {
 			target = t
 			chatModel := modelModule.NewChatModel(t.driver, &t.modelName, t.apiConfig)
+			attempt++
+			ctx, finishTrace := modelModule.WithParserVisionTrace(ctx, "vision_image", attempt, traceItem, chatModel)
 			finish := agentruntime.TrackIO(ctx, "Parser", "VLM", "media=image")
 			r, invErr := chatModel.ChatWithMessages(ctx, messages, &modelModule.ChatConfig{Vision: &visionFlag}, nil)
 			finish()
+			finishTrace(invErr)
 			resp = r
 			return invErr
 		},

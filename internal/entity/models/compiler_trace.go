@@ -17,7 +17,7 @@ type compilerTraceKey struct{}
 
 // CompilerChatAttempt identifies one compiler model invocation in its existing diagnostics.
 type CompilerChatAttempt struct {
-	ChatID      uint64 `json:"chat_id"`
+	ChatID      uint64 `json:"chat_id,omitempty"`
 	Phase       string `json:"phase"`
 	BatchID     uint64 `json:"batch_id,omitempty"`
 	Attempt     uint64 `json:"attempt"`
@@ -28,6 +28,7 @@ type compilerTraceRecord struct {
 	SchemaVersion int       `json:"schema_version"`
 	Timestamp     time.Time `json:"timestamp"`
 	CompilerChatAttempt
+	ParserVision   *ParserVisionTrace         `json:"parser_vision,omitempty"`
 	Dispatch       uint64                     `json:"dispatch,omitempty"`
 	Driver         string                     `json:"driver,omitempty"`
 	Model          string                     `json:"model,omitempty"`
@@ -37,6 +38,7 @@ type compilerTraceRecord struct {
 	HTTPStatus     int                        `json:"http_status,omitempty"`
 	DurationUS     int64                      `json:"duration_us"`
 	Outcome        string                     `json:"outcome"`
+	ErrorKind      string                     `json:"error_kind,omitempty"`
 	RequestStatus  string                     `json:"request_status"`
 	ResponseStatus string                     `json:"response_status"`
 }
@@ -54,18 +56,20 @@ type compilerTraceAttempt struct {
 
 // WithCompilerChatTrace enables capture only for an explicitly labelled compiler attempt.
 func WithCompilerChatTrace(ctx context.Context, correlation CompilerChatAttempt, model *ChatModel) (context.Context, func()) {
+	ctx, finish := withInferenceTrace(ctx, compilerTraceRecord{CompilerChatAttempt: correlation}, model)
+	return ctx, func() { finish(nil) }
+}
+
+func withInferenceTrace(ctx context.Context, record compilerTraceRecord, model *ChatModel) (context.Context, func(error)) {
 	if strings.TrimSpace(common.GetEnv(compilerTraceDirEnv)) == "" || model == nil || model.ModelDriver == nil {
-		return ctx, func() {}
+		return ctx, func(error) {}
 	}
 	sink := compilerTrace()
 	if sink == nil || sink.stopped.Load() {
-		return ctx, func() {}
+		return ctx, func(error) {}
 	}
 	started := time.Now()
-	record := compilerTraceRecord{
-		SchemaVersion: 1, Timestamp: started.UTC(), CompilerChatAttempt: correlation,
-		Driver: model.ModelDriver.Name(),
-	}
+	record.SchemaVersion, record.Timestamp, record.Driver = 1, started.UTC(), model.ModelDriver.Name()
 	if model.ModelName != nil {
 		record.Model = *model.ModelName
 	}
@@ -76,17 +80,20 @@ func WithCompilerChatTrace(ctx context.Context, correlation CompilerChatAttempt,
 		record.Model = ""
 	}
 	attempt := &compilerTraceAttempt{record: record, sink: sink}
-	return context.WithValue(ctx, compilerTraceKey{}, attempt), func() {
+	return context.WithValue(ctx, compilerTraceKey{}, attempt), func(err error) {
 		if attempt.dispatches.Load() != 0 || !sink.tryReserve() {
 			return
 		}
 		record.DurationUS = time.Since(started).Microseconds()
 		record.Outcome, record.RequestStatus, record.ResponseStatus = "unobserved", "transport_unobserved", "transport_unobserved"
+		if record.ParserVision != nil {
+			record.ErrorKind = visionTraceErrorKind(err)
+		}
 		sink.submit(record)
 	}
 }
 
-func beginCompilerTraceDispatch(req *http.Request, apiConfig *APIConfig) func([]byte, int, string) {
+func beginCompilerTraceDispatch(req *http.Request, apiConfig *APIConfig, requestBody map[string]any) func([]byte, int, string, error) {
 	attempt, _ := req.Context().Value(compilerTraceKey{}).(*compilerTraceAttempt)
 	if attempt == nil {
 		return nil
@@ -96,7 +103,7 @@ func beginCompilerTraceDispatch(req *http.Request, apiConfig *APIConfig) func([]
 		return nil
 	}
 	started := time.Now()
-	return func(body []byte, status int, outcome string) {
+	return func(body []byte, status int, outcome string, err error) {
 		record := attempt.record
 		record.Dispatch, record.Timestamp = dispatch, started.UTC()
 		record.HTTPStatus, record.Outcome, record.DurationUS = status, outcome, time.Since(started).Microseconds()
@@ -104,9 +111,20 @@ func beginCompilerTraceDispatch(req *http.Request, apiConfig *APIConfig) func([]
 		if traceContainsSecret(record.Model, secrets) {
 			record.Model = ""
 		}
-		record.captureRequest(req, secrets)
+		var images []string
+		if record.ParserVision != nil {
+			record.ErrorKind = visionTraceErrorKind(err)
+			record.ParserVision = record.ParserVision.sanitized(secrets)
+			images, secrets = record.captureVisionRequest(requestBody, secrets)
+		} else {
+			record.captureRequest(req, secrets)
+		}
 		if outcome == "response_received" {
-			record.Response, record.ResponseStatus = captureCompilerResponse(body, secrets)
+			if record.ParserVision != nil && images == nil {
+				record.ResponseStatus = "image_omission_unverified"
+			} else {
+				record.Response, record.ResponseStatus = captureCompilerResponse(body, secrets, images...)
+			}
 		} else {
 			record.ResponseStatus = outcome
 		}
@@ -144,8 +162,16 @@ func (r *compilerTraceRecord) captureRequest(req *http.Request, secrets []string
 	if json.Unmarshal(body, &fields) != nil || !isCompilerTextMessages(fields["messages"]) {
 		return
 	}
+	r.captureRequestFields(fields, secrets, nil)
+}
+
+func (r *compilerTraceRecord) captureRequestFields(fields map[string]json.RawMessage, secrets, images []string) {
 	if traceJSONContainsSecret(fields["messages"], secrets) || traceJSONContainsSecret(fields["model"], secrets) {
 		r.RequestStatus = "credential_omitted"
+		return
+	}
+	if traceJSONContainsSecret(fields["messages"], images) || traceJSONContainsSecret(fields["model"], images) {
+		r.RequestStatus = "image_content_omitted"
 		return
 	}
 	if raw := fields["model"]; len(raw) != 0 {
@@ -166,6 +192,10 @@ func (r *compilerTraceRecord) captureRequest(req *http.Request, secrets []string
 		}
 		if traceJSONContainsSecret(raw, secrets) {
 			r.RequestStatus = "credential_omitted"
+			return
+		}
+		if traceJSONContainsSecret(raw, images) {
+			r.RequestStatus = "image_content_omitted"
 			return
 		}
 		generation[key] = raw
@@ -246,7 +276,7 @@ func isCompilerGenerationField(key string, raw json.RawMessage) bool {
 	}
 }
 
-func captureCompilerResponse(body []byte, secrets []string) (*compilerTraceResponse, string) {
+func captureCompilerResponse(body []byte, secrets []string, images ...string) (*compilerTraceResponse, string) {
 	if len(body) > compilerTraceRecordLimit {
 		return nil, "size_limit"
 	}
@@ -307,6 +337,9 @@ func captureCompilerResponse(body []byte, secrets []string) (*compilerTraceRespo
 			}
 			if traceJSONContainsSecret(raw, secrets) {
 				return nil, "credential_omitted"
+			}
+			if traceJSONContainsSecret(raw, images) {
+				return nil, "image_content_omitted"
 			}
 		}
 		selected = append(selected, fields)
