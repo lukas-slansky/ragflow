@@ -298,7 +298,7 @@ func extractClaimsForBatch(ctx context.Context, deps common.Deps, llmID, claimPr
 		JSONMode:        true,
 		DisableThinking: true,
 	}
-	raw, err := common.GenJSON(ctx, deps.Chat, req)
+	raw, err := common.GenJSON(common.WithChatPhase(ctx, "tree_claims"), deps.Chat, req)
 	if err != nil {
 		rfcommon.Warn("tree: claim extraction skipped for batch", zap.String("batch", claimBatchLabel(batch)), zap.Error(err))
 		return nil

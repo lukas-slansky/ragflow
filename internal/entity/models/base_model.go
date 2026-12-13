@@ -269,14 +269,21 @@ func (b *BaseModel) doRequest(ctx context.Context, url string, apiConfig *APICon
 		return nil, err
 	}
 
+	var body []byte
+	var status int
+	outcome := "transport_error"
+	if capture := beginCompilerTraceDispatch(req, apiConfig); capture != nil {
+		defer func() { capture(body, status, outcome) }()
+	}
 	resp, err := b.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
 	defer resp.Body.Close()
 
-	var body []byte
+	status = resp.StatusCode
 	if resp.StatusCode != http.StatusOK {
+		outcome = "http_error"
 		body, err = readModelErrorBody(resp.Body)
 		if err != nil {
 			return nil, fmt.Errorf("API request failed with status %d; failed to read error response: %w", resp.StatusCode, err)
@@ -286,9 +293,11 @@ func (b *BaseModel) doRequest(ctx context.Context, url string, apiConfig *APICon
 
 	body, err = readModelResponseBody(resp.Body)
 	if err != nil {
+		outcome = "read_error"
 		return nil, fmt.Errorf("failed to read response: %w", err)
 	}
 
+	outcome = "response_received"
 	return body, nil
 }
 

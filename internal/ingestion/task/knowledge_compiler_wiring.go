@@ -943,6 +943,8 @@ func (c *kcChatInvoker) Chat(ctx context.Context, req kc.ChatRequest) (_ *kc.Cha
 				if _, ok := chatModel.ModelDriver.(*models.OpenAIAPICompatibleModel); ok {
 					attemptCtx = models.WithCompilerChatTimeout(attemptCtx, timeout)
 				}
+				attemptCtx, finishTrace := kc.TraceProviderAttempt(attemptCtx, chatModel)
+				defer finishTrace()
 				started := time.Now()
 				r, err := func() (*models.ChatResponse, error) {
 					finishIO := runtime.TrackIO(ctx, "Compiler", "LLM call", "")

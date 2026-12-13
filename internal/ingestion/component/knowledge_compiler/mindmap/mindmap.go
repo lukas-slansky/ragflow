@@ -75,9 +75,10 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 	for i, batch := range batches {
 		i, batch := i, batch
 		jobs = append(jobs, func() error {
+			batchCtx := common.WithChatBatch(common.WithChatPhase(ctx, "mindmap_generate"), common.NewDiagnosticID())
 			var lastParseErr error
 			for attempt := 0; attempt < mindmapJSONRetryMax; attempt++ {
-				resp, err := deps.Chat.Chat(ctx, common.ChatRequest{
+				resp, err := deps.Chat.Chat(common.WithJSONAttempt(batchCtx, attempt+1), common.ChatRequest{
 					LLMID:           llmID,
 					SystemPrompt:    renderPrompt(batch.text),
 					UserPrompt:      userMessage,

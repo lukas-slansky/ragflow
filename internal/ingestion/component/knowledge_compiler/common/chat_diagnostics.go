@@ -8,6 +8,7 @@ import (
 	"time"
 
 	appcommon "ragflow/internal/common"
+	"ragflow/internal/entity/models"
 
 	"go.uber.org/zap"
 )
@@ -15,6 +16,7 @@ import (
 type chatPhaseKey struct{}
 type chatBatchKey struct{}
 type chatTraceKey struct{}
+type jsonAttemptKey struct{}
 
 var diagnosticSequence atomic.Uint64
 
@@ -29,6 +31,25 @@ func WithChatPhase(ctx context.Context, phase string) context.Context {
 // WithChatBatch associates chat calls with the MAP batch that owns them.
 func WithChatBatch(ctx context.Context, id uint64) context.Context {
 	return context.WithValue(ctx, chatBatchKey{}, id)
+}
+
+// WithJSONAttempt associates an inference call with its JSON retry loop.
+func WithJSONAttempt(ctx context.Context, attempt int) context.Context {
+	return context.WithValue(ctx, jsonAttemptKey{}, attempt)
+}
+
+// TraceProviderAttempt attaches the next diagnostic attempt to the context used
+// by the driver. RecordProviderAttempt logs its outcome when the call returns.
+func TraceProviderAttempt(ctx context.Context, model *models.ChatModel) (context.Context, func()) {
+	trace, ok := ctx.Value(chatTraceKey{}).(*chatTrace)
+	if !ok {
+		return ctx, func() {}
+	}
+	jsonAttempt, _ := ctx.Value(jsonAttemptKey{}).(int)
+	return models.WithCompilerChatTrace(ctx, models.CompilerChatAttempt{
+		ChatID: trace.id, Phase: trace.phase, BatchID: trace.batchID,
+		Attempt: uint64(trace.attempts + 1), JSONAttempt: jsonAttempt,
+	}, model)
 }
 
 type chatTrace struct {

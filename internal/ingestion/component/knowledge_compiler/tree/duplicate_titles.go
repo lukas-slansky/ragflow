@@ -150,7 +150,7 @@ func rewriteTitleGroup(ctx context.Context, deps common.Deps, llmID, title strin
 		UserPrompt:   prompt,
 		Temperature:  &temp,
 	}
-	resp, err := deps.Chat.Chat(ctx, req)
+	resp, err := deps.Chat.Chat(common.WithChatPhase(ctx, "tree_rename"), req)
 	if err != nil {
 		return err
 	}

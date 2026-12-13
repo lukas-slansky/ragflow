@@ -94,7 +94,7 @@ func genJSON(ctx context.Context, chat ChatInvoker, req ChatRequest, unmarshalFn
 	}
 	failureReporter := RetryFailureReporter{}
 	for attempt := 0; attempt <= maxRetries; attempt++ {
-		resp, err := chat.Chat(ctx, req)
+		resp, err := chat.Chat(WithJSONAttempt(ctx, attempt+1), req)
 		category := "malformed_json"
 		if err != nil {
 			category = chatErrorCategory(ctx, err)

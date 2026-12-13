@@ -453,6 +453,7 @@ func summarizeBackoff(ctx context.Context) time.Duration {
 }
 
 func summarizeTexts(ctx context.Context, deps common.Deps, llmID, systemText, userText string, maxToken int) (string, error) {
+	ctx = common.WithChatBatch(common.WithChatPhase(ctx, "tree_summarize"), common.NewDiagnosticID())
 	userPrompt := fmt.Sprintf("%s Keep the summary concise and target approximately %d tokens.", userText, maxToken)
 	for attempt := 0; attempt < raptorMaxRetries; attempt++ {
 		if attempt > 0 {

@@ -54,7 +54,7 @@ func chatRequest(llmID, systemPrompt, userPrompt string) common.ChatRequest {
 // one batch are strictly sequential; batches parallelise at the caller.
 func extractHypergraph(ctx context.Context, deps common.Deps, cfg CompileConfig, nodePrompt, edgePromptTmpl, packedText string) (nodes, edges []map[string]any, err error) {
 	user := UserPrompt(packedText)
-	nodeRaw, err := common.GenJSONOrArray(ctx, deps.Chat, chatRequest(cfg.LLMID, nodePrompt, user))
+	nodeRaw, err := common.GenJSONOrArray(common.WithChatPhase(ctx, "structure_nodes"), deps.Chat, chatRequest(cfg.LLMID, nodePrompt, user))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -84,7 +84,7 @@ func extractHypergraph(ctx context.Context, deps common.Deps, cfg CompileConfig,
 	if strings.TrimSpace(edgePromptTmpl) == "" {
 		return nodes, nil, nil
 	}
-	edgeRaw, err := common.GenJSONOrArray(ctx, deps.Chat, chatRequest(cfg.LLMID, fillKnownNodes(edgePromptTmpl, known), EdgeUserPrompt(packedText)))
+	edgeRaw, err := common.GenJSONOrArray(common.WithChatPhase(ctx, "structure_edges"), deps.Chat, chatRequest(cfg.LLMID, fillKnownNodes(edgePromptTmpl, known), EdgeUserPrompt(packedText)))
 	if err != nil {
 		return nil, nil, err
 	}

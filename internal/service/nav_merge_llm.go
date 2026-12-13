@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	modelModule "ragflow/internal/entity/models"
 	kccommon "ragflow/internal/ingestion/component/knowledge_compiler/common"
@@ -104,7 +105,7 @@ func (l *NavMergeLLM) CreateSummary(ctx context.Context, tenantID, text string) 
 		return "", "", err
 	}
 	temp := navNamingTemperature
-	reply, err := kccommon.GenJSON(ctx, navChatInvoker{modelFactory: l.modelFactory, tenantID: tenantID, modelRef: llmID},
+	reply, err := kccommon.GenJSON(kccommon.WithChatPhase(ctx, "nav_summary"), navChatInvoker{modelFactory: l.modelFactory, tenantID: tenantID, modelRef: llmID},
 		kccommon.ChatRequest{UserPrompt: navNamingPrompt(text), Temperature: &temp}, navNamingMaxRetries)
 	if err != nil {
 		return "", "", err
@@ -135,7 +136,7 @@ func (l *NavMergeLLM) Merge(ctx context.Context, tenantID string, texts []string
 		return "", err
 	}
 	temp := navNamingTemperature
-	reply, err := navChatText(ctx, l.modelFactory, tenantID, llmID, "", navMergePrompt(existing, added), &temp)
+	reply, err := navChatText(kccommon.WithChatPhase(ctx, "nav_merge"), l.modelFactory, tenantID, llmID, "", navMergePrompt(existing, added), &temp)
 	if err != nil {
 		return "", err
 	}
@@ -222,7 +223,9 @@ func (c navChatInvoker) Chat(ctx context.Context, req kccommon.ChatRequest) (*kc
 
 // navChatText dispatches one non-streaming chat call. system may be empty (both
 // nav prompts are single-turn, matching Python's gen_json("", prompt, ...)).
-func navChatText(ctx context.Context, modelFactory *ModelFactory, tenantID, modelRef, system, user string, temperature *float64) (string, error) {
+func navChatText(ctx context.Context, modelFactory *ModelFactory, tenantID, modelRef, system, user string, temperature *float64) (_ string, resultErr error) {
+	ctx, finishChat := kccommon.BeginChat(ctx)
+	defer func() { finishChat(resultErr) }()
 	if modelFactory == nil {
 		return "", fmt.Errorf("datasetnav: model factory not initialized")
 	}
@@ -246,7 +249,16 @@ func navChatText(ctx context.Context, modelFactory *ModelFactory, tenantID, mode
 		{Role: "system", Content: system},
 		{Role: "user", Content: user},
 	}
-	resp, err := chatModel.ChatWithMessages(ctx, msgs, config, nil)
+	attemptCtx, finishTrace := kccommon.TraceProviderAttempt(ctx, chatModel)
+	defer finishTrace()
+	started := time.Now()
+	resp, err := chatModel.ChatWithMessages(attemptCtx, msgs, config, nil)
+	var finishReason string
+	var usage modelModule.ReportedChatUsage
+	if resp != nil {
+		finishReason, usage = string(resp.FinishReason), resp.ReportedUsage
+	}
+	kccommon.RecordProviderAttempt(ctx, time.Since(started), finishReason, usage.Prompt, usage.Completion, err)
 	if err != nil {
 		return "", err
 	}

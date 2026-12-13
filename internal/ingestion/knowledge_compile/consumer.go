@@ -1362,7 +1362,7 @@ func rewriteMergedWikiPages(ctx context.Context, tenant string, pages []kccommon
 				strings.Join(kccommon.MetaStringSlice(page.Meta, "entity_names"), ", "),
 				kccommon.MetaString(page.Meta, "summary"),
 				page.Content)
-			response, err := deps.Chat.Chat(ctx, kccommon.ChatRequest{
+			response, err := deps.Chat.Chat(kccommon.WithChatPhase(ctx, "wiki_dataset_rewrite"), kccommon.ChatRequest{
 				LLMID:        defaultLLMID,
 				SystemPrompt: wikiPageRewriteSystemPrompt,
 				UserPrompt:   prompt,
