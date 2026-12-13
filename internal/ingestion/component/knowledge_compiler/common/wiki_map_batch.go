@@ -15,10 +15,16 @@
 
 package common
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 // MaxWikiMapBatchPayloadBytes limits the serialized manifest and extraction together.
 const MaxWikiMapBatchPayloadBytes = 1 << 20
+
+// ErrWikiMapBatchIntegrity indicates that a canonical record failed verification.
+var ErrWikiMapBatchIntegrity = errors.New("wiki MAP batch: canonical record failed integrity verification")
 
 // WikiMapBatchKey scopes a batch digest to its actual metadata owner.
 type WikiMapBatchKey struct {

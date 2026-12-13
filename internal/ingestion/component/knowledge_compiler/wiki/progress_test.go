@@ -36,7 +36,8 @@ func TestWikiProgressMapReportsBeforeAllBatchesFinish(t *testing.T) {
 	serialProgressBatches(t)
 	var values []float64
 	ctx := wikiProgressContext(t, &values)
-	_, err := runMapBatches(ctx, [][]common.Chunk{{{ID: "first"}}, {{ID: "second"}}}, progress.Window{Base: 0.2, Span: 0.4}, mapBatchGroup{tokenCounts: []int{0, 0}}, func(_ context.Context, batch []common.Chunk) (wikiExtract, error) {
+	_, err := runMapBatches(ctx, [][]common.Chunk{{{ID: "first"}}, {{ID: "second"}}}, progress.Window{Base: 0.2, Span: 0.4}, mapBatchGroup{tokenCounts: []int{0, 0}}, func(_ context.Context, job mapBatchJob) (wikiExtract, error) {
+		batch := job.chunks
 		if batch[0].ID == "second" && (len(values) != 1 || math.Abs(values[0]-0.4) > 1e-9) {
 			t.Errorf("first batch did not advance progress before second started: %v", values)
 		}

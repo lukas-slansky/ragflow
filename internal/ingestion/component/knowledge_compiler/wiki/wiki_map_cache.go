@@ -38,14 +38,7 @@ type wikiMapChunkVersion struct {
 	contentHash string
 }
 
-// runVersionedMap reuses immutable per-chunk results for the same ordered
-// batch inputs. The active snapshot tracks evidence at chunk granularity.
-func (p *wikiPipeline) runVersionedMap(budget int) error {
-	templateFingerprint, err := p.wikiMapTemplateFingerprint()
-	if err != nil {
-		return err
-	}
-	llmFingerprint := wikiMapHash(p.llmID)
+func (p *wikiPipeline) loadPreviousMapState(templateFingerprint, llmFingerprint string) error {
 	// Active-state lineage predates batch-aware cache keys and is independent
 	// of the packing budget so evidence can be reconciled in either direction.
 	p.activeStateKey = wikiMapHash(strings.Join([]string{
@@ -65,21 +58,39 @@ func (p *wikiPipeline) runVersionedMap(budget int) error {
 		}
 	}
 
-	var cacheable, uncacheable []common.Chunk
-	for _, chunk := range p.inputs.Chunks {
+	return nil
+}
+
+func splitVersionedMapChunks(chunks []common.Chunk) (cacheable, uncacheable []common.Chunk) {
+	for _, chunk := range chunks {
 		if strings.TrimSpace(chunk.ID) == "" {
 			uncacheable = append(uncacheable, chunk)
 		} else {
 			cacheable = append(cacheable, chunk)
 		}
 	}
+	return cacheable, uncacheable
+}
+
+// runVersionedMap reuses immutable per-chunk results for the same ordered
+// batch inputs. The active snapshot tracks evidence at chunk granularity.
+func (p *wikiPipeline) runVersionedMap(budget int) error {
+	templateFingerprint, err := p.wikiMapTemplateFingerprint()
+	if err != nil {
+		return err
+	}
+	llmFingerprint := wikiMapHash(p.llmID)
+	if err := p.loadPreviousMapState(templateFingerprint, llmFingerprint); err != nil {
+		return err
+	}
+
+	cacheable, uncacheable := splitVersionedMapChunks(p.inputs.Chunks)
 	batches, counts := common.PackBatchesWithTokenCounts(cacheable, budget, p.deps.Tokenizer)
 	versions, keys := p.identifyWikiMapVersions(batches, len(cacheable), budget, templateFingerprint, llmFingerprint)
 	cached, err := p.deps.WikiMapVersions.GetWikiMapVersions(p.ctx, p.tenantID, p.datasetID, keys)
 	if err != nil {
 		return fmt.Errorf("wiki: load MAP versions: %w", err)
 	}
-
 	extracts := make([]wikiExtract, len(cacheable))
 	var missBatches [][]common.Chunk
 	var missCounts, missOffsets []int

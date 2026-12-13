@@ -306,17 +306,17 @@ func TestWikiMapBatchPayloadAndIntegrity(t *testing.T) {
 	}
 	other := batch
 	other.PackingBudget++
-	if got, _, err := store.CreateOrGet(t.Context(), other); got != nil || !errors.Is(err, errWikiMapBatchIntegrity) {
+	if got, _, err := store.CreateOrGet(t.Context(), other); got != nil || !errors.Is(err, kc.ErrWikiMapBatchIntegrity) {
 		t.Fatalf("winner metadata mismatch accepted: %v", err)
 	}
 	if err := db.Model(&entity.WikiMapBatch{}).Where("batch_key = ?", batch.BatchKey).
 		Update("payload_sha256", strings.Repeat("0", 64)).Error; err != nil {
 		t.Fatal(err)
 	}
-	if got, err := store.Get(t.Context(), batch.WikiMapBatchKey); got != nil || !errors.Is(err, errWikiMapBatchIntegrity) {
+	if got, err := store.Get(t.Context(), batch.WikiMapBatchKey); got != nil || !errors.Is(err, kc.ErrWikiMapBatchIntegrity) {
 		t.Fatalf("corrupt payload served: %v", err)
 	}
-	if got, _, err := store.CreateOrGet(t.Context(), batch); got != nil || !errors.Is(err, errWikiMapBatchIntegrity) {
+	if got, _, err := store.CreateOrGet(t.Context(), batch); got != nil || !errors.Is(err, kc.ErrWikiMapBatchIntegrity) {
 		t.Fatalf("corrupt winner accepted: %v", err)
 	}
 }

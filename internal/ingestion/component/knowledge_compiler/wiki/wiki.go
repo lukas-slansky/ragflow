@@ -58,9 +58,8 @@ func SetBatchSubmitter(submit func(ctx context.Context, jobs []func() error) err
 	batchSubmitter = submit
 }
 
-// runBatches mirrors the other compiler variants: concurrent under the wired
-// global compiler pool, or serial when no submitter is set. The first error is
-// returned after all jobs settle; the global pool is never StopWait'd.
+// runBatches uses the shared compiler pool or executes jobs serially when no
+// submitter is set. Cancellation may end a pool wait before a job returns.
 func runBatches(ctx context.Context, jobs []func() error) error {
 	if len(jobs) == 0 {
 		return nil
@@ -611,6 +610,9 @@ func pageResultsDebug(pages []wikiPageResult) []string {
 
 func (p *wikiPipeline) runMap() error {
 	budget := getWikiMapBatchTokens()
+	if p.deps.WikiMapBatches != nil {
+		return p.runCanonicalMap(budget)
+	}
 	if p.deps.WikiMapVersions != nil && versionedMapEnabledForRun(p.tenantID, p.datasetID) {
 		err := p.runVersionedMap(budget)
 		for i := range p.mapExtracts {
@@ -652,17 +654,23 @@ func logMapCache(runID uint64, enabled bool, budget, hits, misses, uncacheable i
 		zap.Int("cache_hits", hits), zap.Int("cache_misses", misses), zap.Int("uncacheable_chunks", uncacheable))
 }
 
-func runMapBatches(
+type mapBatchJob struct {
+	index  int
+	id     uint64
+	chunks []common.Chunk
+}
+
+func runMapBatches[T any](
 	ctx context.Context,
 	batches [][]common.Chunk,
 	window progress.Window,
 	group mapBatchGroup,
-	mapBatch func(context.Context, []common.Chunk) (wikiExtract, error),
-) ([]wikiExtract, error) {
+	mapBatch func(context.Context, mapBatchJob) (T, error),
+) ([]T, error) {
 	if len(batches) == 0 {
 		return nil, nil
 	}
-	extracts := make([]wikiExtract, len(batches))
+	results := make([]T, len(batches))
 	completed := window.WithPhase("batch:map").Counter(ctx, len(batches))
 	jobs := make([]func() error, 0, len(batches))
 	for i, batch := range batches {
@@ -683,12 +691,12 @@ func runMapBatches(
 				return err
 			}
 			batchCtx := common.WithChatBatch(common.WithChatPhase(ctx, "wiki_map"), batchID)
-			extract, err := mapBatch(batchCtx, batch)
+			result, err := mapBatch(batchCtx, mapBatchJob{index: i, id: batchID, chunks: batch})
 			if err != nil {
 				return err
 			}
 			// Distinct slice index per batch keeps results stable without locks.
-			extracts[i] = extract
+			results[i] = result
 			completed()
 			return nil
 		})
@@ -696,23 +704,27 @@ func runMapBatches(
 	if err := runBatches(ctx, jobs); err != nil {
 		return nil, err
 	}
-	return extracts, nil
+	return results, nil
 }
 
-func (p *wikiPipeline) mapBatch(ctx context.Context, batch []common.Chunk) (wikiExtract, error) {
-	parserConfig, _ := p.inputs.VariantSpecific["parser_config"].(map[string]any)
-	user, _ := buildWikiMapPrompt(p.docID, batch, parserConfig, p.param.Language)
-	raw, err := common.GenJSON(ctx, p.deps.Chat, common.ChatRequest{
-		LLMID:        p.llmID,
-		SystemPrompt: wikiMapSystem,
-		UserPrompt:   user,
-	})
+func (p *wikiPipeline) mapBatch(ctx context.Context, job mapBatchJob) (wikiExtract, error) {
+	raw, err := p.requestMapExtraction(ctx, job.chunks)
 	if err != nil {
 		return wikiExtract{}, err
 	}
 	extract := parseWikiExtract(raw)
 	extract.Mode = p.wikiMode()
 	return extract, nil
+}
+
+func (p *wikiPipeline) requestMapExtraction(ctx context.Context, batch []common.Chunk) (map[string]any, error) {
+	parserConfig, _ := p.inputs.VariantSpecific["parser_config"].(map[string]any)
+	user, _ := buildWikiMapPrompt(p.docID, batch, parserConfig, p.param.Language)
+	return common.GenJSON(ctx, p.deps.Chat, common.ChatRequest{
+		LLMID:        p.llmID,
+		SystemPrompt: wikiMapSystem,
+		UserPrompt:   user,
+	})
 }
 
 func (p *wikiPipeline) runPlan() (wikiPlan, error) {

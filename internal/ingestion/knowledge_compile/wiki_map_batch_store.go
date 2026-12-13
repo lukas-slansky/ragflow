@@ -38,12 +38,11 @@ import (
 const wikiMapBatchStorageTimeout = 10 * time.Second
 
 var (
-	errWikiMapBatchInvalid   = errors.New("wiki MAP batch: invalid key or metadata")
-	errWikiMapBatchSize      = errors.New("wiki MAP batch: payload must be between 1 byte and 1 MiB")
-	errWikiMapBatchIntegrity = errors.New("wiki MAP batch: canonical record failed integrity verification")
-	errWikiMapBatchOwner     = errors.New("wiki MAP batch: metadata owner no longer exists in scope")
-	errWikiMapBatchLookup    = errors.New("wiki MAP batch: canonical lookup failed")
-	errWikiMapBatchWrite     = errors.New("wiki MAP batch: canonical write could not be confirmed")
+	errWikiMapBatchInvalid = errors.New("wiki MAP batch: invalid key or metadata")
+	errWikiMapBatchSize    = errors.New("wiki MAP batch: payload must be between 1 byte and 1 MiB")
+	errWikiMapBatchOwner   = errors.New("wiki MAP batch: metadata owner no longer exists in scope")
+	errWikiMapBatchLookup  = errors.New("wiki MAP batch: canonical lookup failed")
+	errWikiMapBatchWrite   = errors.New("wiki MAP batch: canonical write could not be confirmed")
 )
 
 type wikiMapBatchStore struct {
@@ -80,7 +79,7 @@ func (s *wikiMapBatchStore) Get(ctx context.Context, key kc.WikiMapBatchKey) (*k
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if err != nil && !errors.Is(err, errWikiMapBatchIntegrity) {
+	if err != nil && !errors.Is(err, kc.ErrWikiMapBatchIntegrity) {
 		return nil, errWikiMapBatchLookup
 	}
 	return batch, err
@@ -115,7 +114,7 @@ func (s *wikiMapBatchStore) load(ctx context.Context, key kc.WikiMapBatchKey) (*
 	}
 	if !validWikiMapBatchMetadata(*batch) || !validWikiMapBatchSize(row.Payload) ||
 		len(row.Payload) != row.PayloadBytes || wikiMapBatchChecksum(row.Payload) != row.PayloadSHA256 {
-		return nil, errWikiMapBatchIntegrity
+		return nil, kc.ErrWikiMapBatchIntegrity
 	}
 	return batch, nil
 }
@@ -175,7 +174,7 @@ func (s *wikiMapBatchStore) createOrGet(ctx context.Context, candidate kc.WikiMa
 		if existing.SchemaVersion != candidate.SchemaVersion || existing.PackingVersion != candidate.PackingVersion ||
 			existing.PackingBudget != candidate.PackingBudget || existing.MemberCount != candidate.MemberCount ||
 			existing.TemplateFingerprint != candidate.TemplateFingerprint || existing.LLMFingerprint != candidate.LLMFingerprint {
-			return errWikiMapBatchIntegrity
+			return kc.ErrWikiMapBatchIntegrity
 		}
 		winner, outcome = existing, kc.WikiMapBatchRecovered
 		if dao.IsDuplicateKeyErr(writeErr) {
@@ -189,7 +188,7 @@ func (s *wikiMapBatchStore) createOrGet(ctx context.Context, candidate kc.WikiMa
 	switch {
 	case err == nil:
 		return winner, outcome, nil
-	case errors.Is(err, errWikiMapBatchOwner), errors.Is(err, errWikiMapBatchIntegrity):
+	case errors.Is(err, errWikiMapBatchOwner), errors.Is(err, kc.ErrWikiMapBatchIntegrity):
 		return nil, "", err
 	default:
 		return nil, "", errWikiMapBatchWrite

@@ -248,9 +248,12 @@ type Deps struct {
 	// the DocStore-backed store keys its rows ragflow_<tenant_id>/<kb_id> and
 	// fails loudly on an empty scope.
 	WikiMapVersions WikiMapVersionStore // optional (wiki version cache)
-	Redis           RedisClient         // optional (datasetnav)
-	TenantID        string
-	DatasetID       string
+	// WikiMapBatches activates canonical MAP execution when injected. Production
+	// wiring leaves it nil until canonical cache reclamation is safe.
+	WikiMapBatches WikiMapBatchStore
+	Redis          RedisClient // optional (datasetnav)
+	TenantID       string
+	DatasetID      string
 	// ModelContextLen is the chat model's context window in tokens
 	// (content_length). Prompt-packing helpers use it to size input quotas.
 	ModelContextLen int

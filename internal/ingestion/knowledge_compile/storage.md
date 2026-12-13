@@ -115,9 +115,12 @@ eligible ownership unchanged would allow an older worker to insert again.
 Soft deletion and version retention need to decide when hard reclamation
 is permitted before integrating the store.
 
-The canonical store is currently unwired. MAP execution continues to use its
-existing document-engine storage. Migration creates an empty table and leaves
-historical extraction and active-state records in place.
+Canonical execution is available through the compiler's `Deps.WikiMapBatches`
+dependency. Tests inject it explicitly. The production resolver leaves it
+unset, so deployments continue to use document-engine MAP storage. There is
+no environment or template setting that enables canonical execution. Migration
+creates an empty table and leaves historical extraction and active-state
+records in place.
 
 ### Canonical identity and payload
 
@@ -141,9 +144,44 @@ references before normalization. The compiler must check finish metadata
 through the existing JSON chat path before passing an extraction to this
 validator. An encoder error produces no canonical candidate.
 
-WCR-04C must preserve previously persisted successful canonical batches when
-validation fails for another batch.
+### Execution and recovery
 
-WCR-04D must verify concurrent owner deletion and canonical insertion against
-MySQL, integrate durable lifecycle fencing for delayed workers, and verify
-migration-aware rollback.
+With the canonical store injected, each eligible job reads and validates its
+canonical record. On a miss it uses the usual MAP inference and JSON retry
+policy, validates the normalized extraction once, and calls the store before the
+job returns. It uses the returned winner for all projections. Ineligible
+batches run ordinary MAP without a cache write. This execution path never reads
+or fills historical per-chunk MAP extract records. It still loads the prior
+active snapshot for reconciliation.
+
+The durability boundary is the canonical row's metadata transaction commit.
+A hit, insert, or reconciled write can supply a batch for later runs even when
+the current compilation fails. Batch results are assembled in scheduled order
+only after all jobs succeed. Active evidence reconciliation then uses the
+existing lineage and retraction rules. Final Wiki products and active state
+follow the existing publication path after successful compilation.
+
+| Condition | Result |
+|---|---|
+| Later inference, validation, storage, or compilation failure | Earlier committed batches remain reusable. Failed compilation emits no new products or active snapshot. |
+| Known output length termination or invalid extraction | That batch writes no candidate. Canonical validation adds no inference retries. |
+| Corrupt record or mismatched manifest | Fail closed. A corrupt cache hit does not trigger inference. A corrupt winner is never projected or replaced. |
+| Ambiguous write acknowledgement | The store reconciles the same candidate under its bounded retry policy. An unresolved write fails the compilation. A later run checks for a committed record before inference. |
+| Parent cancellation before persistence | No new insert is attempted once cancellation is observed. A later run may need inference. |
+| Parent cancellation during or after persistence | The write uses the parent context. A commit can race cancellation, and a later run reuses a committed row. The cancelled run emits no partial output. |
+
+Canonical jobs emit `wiki: canonical MAP batch` with `map_run_id`,
+`batch_id`, `batch_index`, `stage`, and `outcome`. These IDs correlate with
+the existing MAP batch and chat events. Stage values include `cache_hit`,
+`extraction_completed`, `persistence_completed`, `concurrent_winner_reused`,
+`ambiguous_persistence_recovered`, `persistence_failed`,
+`integrity_validation_failed`, `cache_read_failed`, and
+`extraction_validation_failed`. Extraction completion means validation
+produced a candidate. Persistence completion means the store confirmed a
+new commit and the returned canonical record passed projection checks.
+An acknowledged commit can be reported even if the run returns cancelled.
+The events carry no source contents, persistent identifiers, or raw errors.
+
+Before production wiring enables writes, WCR-04D must integrate owner deletion
+and cache cleanup, fence delayed workers, verify concurrent owner deletion
+and canonical insertion against MySQL, and verify migration-aware rollback.
