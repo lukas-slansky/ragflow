@@ -68,3 +68,53 @@ outside the alternative branches.
 Rebuild cleanup selects navigation by role and merged structure rows by dataset
 scope. It must not delete all rows sharing a compilation kind, since document
 inputs and dataset outputs now use the same canonical value.
+
+## Canonical Wiki MAP batches
+
+The metadata database table `wiki_map_batch` can store one complete validated
+extraction and its ordered source manifest per batch digest. The compiler owns
+the payload format and must validate the extraction and manifest before passing
+them to the store. The table stores the schema and packing versions, effective
+packing budget, model and template fingerprints, and source member count.
+The store verifies the encoded payload's byte count and SHA-256 on read.
+The serialized manifest and extraction together are limited to 1 MiB.
+
+Reads require the batch digest, tenant, dataset, and document. A missing row
+or a missing owner in that scope is a cache miss. An integrity failure is an
+error. The database primary key selects the first committed extraction.
+The losing writer reads and returns the winner from the primary database.
+After an ambiguous write, the store checks the primary for the committed row.
+Recoverable failures allow at most three write attempts in a single bounded
+operation. The parent context governs the operation, including reconciliation.
+A write cancelled around commit may still have committed. A later invocation
+can discover that row. The store uses a silent SQL session and returns
+sanitized errors.
+
+### Ownership and deletion
+
+Each write locks the dataset and then the document for the duration of its
+insert transaction. On SQLite, the write transaction acquires SQLite's
+database-wide write lock before reading either owner. The transaction verifies
+the dataset's tenant and the document's dataset. A committed metadata deletion
+therefore prevents a stale worker from inserting a batch for that owner.
+Document and dataset IDs must identify one lifetime and must never be reused
+after hard reclamation.
+
+When compiler integration enables writes, the reclamation paths must remove
+canonical rows by tenant, dataset, and document in the same metadata transaction
+as hard deletion of the owner. Acquire owner locks in dataset-then-document
+order before deleting associated cache rows. The scoped ownership index also
+supports deleting all canonical records for a dataset. Existing document
+engine cleanup cannot remove these metadata rows.
+
+If a later cleanup path needs to reclaim the cache while retaining the
+metadata owner, it must first introduce a persistent eligibility fence or owner
+generation. The insert transaction must check that fence, and reclamation
+must change it and remove the rows atomically. Deleting cache rows while leaving
+eligible ownership unchanged would allow an older worker to insert again.
+Soft deletion and version retention need to decide when hard reclamation
+is permitted before integrating the store.
+
+The canonical store is currently unwired. MAP execution continues to use its
+existing document-engine storage. Migration creates an empty table and leaves
+historical extraction and active-state records in place.
