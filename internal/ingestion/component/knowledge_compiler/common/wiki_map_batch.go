@@ -17,6 +17,9 @@ package common
 
 import "context"
 
+// MaxWikiMapBatchPayloadBytes limits the serialized manifest and extraction together.
+const MaxWikiMapBatchPayloadBytes = 1 << 20
+
 // WikiMapBatchKey scopes a batch digest to its actual metadata owner.
 type WikiMapBatchKey struct {
 	BatchKey   string

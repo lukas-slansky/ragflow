@@ -35,10 +35,7 @@ import (
 	kc "ragflow/internal/ingestion/component/knowledge_compiler/common"
 )
 
-const (
-	maxWikiMapBatchPayloadBytes = 1 << 20
-	wikiMapBatchStorageTimeout  = 10 * time.Second
-)
+const wikiMapBatchStorageTimeout = 10 * time.Second
 
 var (
 	errWikiMapBatchInvalid   = errors.New("wiki MAP batch: invalid key or metadata")
@@ -279,7 +276,7 @@ func validWikiMapBatchDigest(value string) bool {
 }
 
 func validWikiMapBatchSize(payload []byte) bool {
-	return len(payload) > 0 && len(payload) <= maxWikiMapBatchPayloadBytes
+	return len(payload) > 0 && len(payload) <= kc.MaxWikiMapBatchPayloadBytes
 }
 
 func wikiMapBatchChecksum(payload []byte) string {

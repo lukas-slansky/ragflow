@@ -118,3 +118,32 @@ is permitted before integrating the store.
 The canonical store is currently unwired. MAP execution continues to use its
 existing document-engine storage. Migration creates an empty table and leaves
 historical extraction and active-state records in place.
+
+### Canonical identity and payload
+
+The `canonical-batch-v1` key hashes the scope and the ordered batch members.
+The scope includes the packing version and effective budget, tenant, dataset,
+document, and the existing MAP template and model fingerprints. Each member
+contributes fixed-width hashes of its chunk ID and effective text. The batch's
+position within the compilation is excluded. Historical cache rows are outside
+the canonical namespace. Active-state lineage continues to use its own key.
+
+The payload encodes the ordered chunk IDs and content digests alongside the
+complete normalized extraction. It retains multiple source references on each
+item. The store records the byte count and SHA-256 separately. A read verifies
+the record header, manifest, and normalized encoding before projecting the
+winning extraction by chunk. Each projected version key hashes the batch key,
+the exact returned payload's SHA-256, and the zero-based member ordinal.
+
+Canonical validation accepts the existing JSON repair and missing-source
+fallback. It rejects explicit unknown, conflicting, or invalid source
+references before normalization. The compiler must check finish metadata
+through the existing JSON chat path before passing an extraction to this
+validator. An encoder error produces no canonical candidate.
+
+WCR-04C must preserve previously persisted successful canonical batches when
+validation fails for another batch.
+
+WCR-04D must verify concurrent owner deletion and canonical insertion against
+MySQL, integrate durable lifecycle fencing for delayed workers, and verify
+migration-aware rollback.

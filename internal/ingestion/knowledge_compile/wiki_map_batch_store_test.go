@@ -289,14 +289,14 @@ func TestWikiMapBatchInsertHoldsOwnershipUntilCommit(t *testing.T) {
 func TestWikiMapBatchPayloadAndIntegrity(t *testing.T) {
 	_, db, batch := wikiMapBatchFixture(t)
 	store := NewWikiMapBatchStore(db)
-	for _, size := range []int{0, maxWikiMapBatchPayloadBytes + 1} {
+	for _, size := range []int{0, kc.MaxWikiMapBatchPayloadBytes + 1} {
 		invalid := batch
 		invalid.Payload = make([]byte, size)
 		if got, _, err := store.CreateOrGet(t.Context(), invalid); got != nil || !errors.Is(err, errWikiMapBatchSize) {
 			t.Fatalf("payload size %d was not rejected: %v", size, err)
 		}
 	}
-	batch.Payload = bytes.Repeat([]byte{0xab}, maxWikiMapBatchPayloadBytes)
+	batch.Payload = bytes.Repeat([]byte{0xab}, kc.MaxWikiMapBatchPayloadBytes)
 	if got, _, err := store.CreateOrGet(t.Context(), batch); got == nil || err != nil {
 		t.Fatalf("boundary size not accepted: %v", err)
 	}
