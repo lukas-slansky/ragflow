@@ -32,6 +32,7 @@ func setupServiceTestDB(t *testing.T) *gorm.DB {
 	})
 	models := []interface{}{
 		&entity.Document{},
+		&entity.WikiMapBatch{}, &entity.WikiMapOwner{},
 		&entity.Knowledgebase{},
 		&entity.Task{},
 		&entity.IngestionTask{},

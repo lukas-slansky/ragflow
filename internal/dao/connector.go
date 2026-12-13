@@ -315,6 +315,9 @@ func (dao *ConnectorDAO) RebuildConnector(ctx context.Context, db *gorm.DB, conn
 				tokenNum += document.TokenNum
 				chunkNum += document.ChunkNum
 			}
+			if err := ReclaimWikiMapBatches(tx, connector.TenantID, kbID, docIDs); err != nil {
+				return err
+			}
 
 			var mappings []entity.File2Document
 			if err := tx.WithContext(ctx).Where("document_id IN ?", docIDs).Find(&mappings).Error; err != nil {
@@ -346,7 +349,7 @@ func (dao *ConnectorDAO) RebuildConnector(ctx context.Context, db *gorm.DB, conn
 					return err
 				}
 			}
-			if err := tx.WithContext(ctx).Where("id IN ?", docIDs).Delete(&entity.Document{}).Error; err != nil {
+			if err := tx.WithContext(ctx).Where("kb_id = ? AND id IN ?", kbID, docIDs).Delete(&entity.Document{}).Error; err != nil {
 				return err
 			}
 			if err := tx.WithContext(ctx).Model(&entity.Knowledgebase{}).

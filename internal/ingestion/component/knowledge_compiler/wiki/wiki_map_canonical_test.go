@@ -35,6 +35,7 @@ import (
 	"gorm.io/gorm/logger"
 
 	appcommon "ragflow/internal/common"
+	"ragflow/internal/dao"
 	"ragflow/internal/entity"
 	"ragflow/internal/ingestion/component/knowledge_compiler/common"
 	"ragflow/internal/ingestion/knowledge_compile"
@@ -55,13 +56,22 @@ func openCanonicalMapDB(t *testing.T, path string) *gorm.DB {
 	return db
 }
 
+func openCanonicalStore(t *testing.T, db *gorm.DB) common.WikiMapBatchStore {
+	t.Helper()
+	store, err := knowledge_compile.OpenWikiMapBatchStore(t.Context(), db, "tenant-1", "kb-1", "doc-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
 func canonicalMapExecutionFixture(t *testing.T) (*wikiPipeline, *gorm.DB, string) {
 	t.Helper()
 	// With the fixture budget, each nonempty input is its own batch.
 	t.Setenv(wikiMapBatchTokensEnv, "1")
 	path := filepath.Join(t.TempDir(), "metadata.db")
 	db := openCanonicalMapDB(t, path)
-	if err := db.AutoMigrate(&entity.Knowledgebase{}, &entity.Document{}, &entity.WikiMapBatch{}); err != nil {
+	if err := db.AutoMigrate(&entity.Knowledgebase{}, &entity.Document{}, &entity.WikiMapBatch{}, &entity.WikiMapOwner{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Create(&entity.Knowledgebase{ID: "kb-1", TenantID: "tenant-1"}).Error; err != nil {
@@ -76,7 +86,7 @@ func canonicalMapExecutionFixture(t *testing.T) (*wikiPipeline, *gorm.DB, string
 			{ID: "a", Text: "private-alpha source text"}, {ID: "b", Text: "private-beta source text"},
 		}},
 		param: common.Param{TemplateID: "template"},
-		deps:  common.Deps{TenantID: "tenant-1", DatasetID: "kb-1", WikiMapBatches: knowledge_compile.NewWikiMapBatchStore(db)},
+		deps:  common.Deps{TenantID: "tenant-1", DatasetID: "kb-1", WikiMapBatches: openCanonicalStore(t, db)},
 	}
 	return p, db, path
 }
@@ -185,7 +195,7 @@ func TestCanonicalMapExecutionColdAndWarm(t *testing.T) {
 
 	warm := *p
 	warm.mapExtracts = nil
-	warm.deps.WikiMapBatches = knowledge_compile.NewWikiMapBatchStore(openCanonicalMapDB(t, path))
+	warm.deps.WikiMapBatches = openCanonicalStore(t, openCanonicalMapDB(t, path))
 	logs.TakeAll()
 	if err := warm.runMap(); err != nil {
 		t.Fatal(err)
@@ -350,7 +360,7 @@ func TestCanonicalMapExecutionConcurrentWinner(t *testing.T) {
 	first, db, path := canonicalMapExecutionFixture(t)
 	first.inputs.Chunks = first.inputs.Chunks[:1]
 	second := *first
-	second.deps.WikiMapBatches = knowledge_compile.NewWikiMapBatchStore(openCanonicalMapDB(t, path))
+	second.deps.WikiMapBatches = openCanonicalStore(t, openCanonicalMapDB(t, path))
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	first.ctx, second.ctx = ctx, ctx
@@ -535,6 +545,29 @@ func TestCanonicalMapExecutionActivationAndLegacyIsolation(t *testing.T) {
 		!slices.Equal(mapClaimStatements(p.mapExtracts), []string{"a", "b", "chunk-1"}) {
 		t.Fatalf("mixed warm execution had unexpected cache misses: %v, calls=%v", err, calls)
 	}
+	// Functional rollback still finds the original immutable version, and
+	// re-enabling canonical execution still finds the committed batches.
+	p.inputs.Chunks = all[:1]
+	p.deps.WikiMapBatches = nil
+	p.mapExtracts = nil
+	calls = nil
+	if err := p.runMap(); err != nil || len(calls) != 0 || !slices.Equal(mapClaimStatements(p.mapExtracts), []string{"legacy"}) || p.activeStateKey != key || countCanonicalMapRows(t, db) != 2 {
+		t.Fatalf("rollback lost historical state: %v", err)
+	}
+	p.deps.WikiMapBatches = openCanonicalStore(t, db)
+	p.inputs.Chunks = all
+	p.inputs.Chunks[1].Text = "changed source"
+	if err := p.runMap(); err != nil || !slices.Equal(calls, []string{"b"}) || countCanonicalMapRows(t, db) != 3 {
+		t.Fatalf("content edit failed to reuse intact batch: %v, calls=%v", err, calls)
+	}
+	t.Setenv(wikiMapBatchTokensEnv, "2")
+	if err := p.runMap(); err != nil || len(calls) != 3 {
+		t.Fatalf("budget change failed: %v, calls=%v", err, calls)
+	}
+	t.Setenv(wikiMapBatchTokensEnv, "1")
+	if err := p.runMap(); err != nil || len(calls) != 3 {
+		t.Fatalf("budget rollback missed intact batches: %v, calls=%v", err, calls)
+	}
 }
 
 func TestCanonicalMapExecutionSurvivesRefineFailure(t *testing.T) {
@@ -679,5 +712,67 @@ func TestCanonicalMapExecutionPoolFailureRetainsCommit(t *testing.T) {
 	if err := p.runMap(); err != nil || !slices.Equal(mapClaimStatements(p.mapExtracts), []string{"persisted", "retried"}) ||
 		countCanonicalMapRows(t, db) != 2 {
 		t.Fatalf("resumed pool run failed to reuse its commit: %v", err)
+	}
+}
+
+func TestCanonicalMapDelayedInferenceAfterReclamation(t *testing.T) {
+	for _, scope := range []string{"retained", "document", "dataset"} {
+		t.Run(scope, func(t *testing.T) {
+			serialProgressBatches(t)
+			p, db, path := canonicalMapExecutionFixture(t)
+			p.inputs.Chunks = p.inputs.Chunks[:1]
+			cleanup := openCanonicalMapDB(t, path)
+			var fresh common.WikiMapBatchStore
+			p.deps.Chat = chatFunc(func(ctx context.Context, _ common.ChatRequest) (*common.ChatResponse, error) {
+				// Reclaim while the old job is waiting for its provider. No SQL lock
+				// from compilation may be held across this call.
+				err := cleanup.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+					ids := []string{p.docID}
+					if scope == "dataset" {
+						ids = nil
+					}
+					for range 2 {
+						if err := dao.ReclaimWikiMapBatches(tx, p.tenantID, p.datasetID, ids); err != nil {
+							return err
+						}
+					}
+					if scope == "retained" {
+						return nil
+					}
+					if err := tx.Delete(&entity.Document{}, "id = ?", p.docID).Error; err != nil {
+						return err
+					}
+					if scope == "dataset" {
+						if err := tx.Delete(&entity.Knowledgebase{}, "id = ?", p.datasetID).Error; err != nil {
+							return err
+						}
+						if err := tx.Create(&entity.Knowledgebase{ID: p.datasetID, TenantID: p.tenantID}).Error; err != nil {
+							return err
+						}
+					}
+					return tx.Create(&entity.Document{ID: p.docID, KbID: p.datasetID, ParserConfig: entity.JSONMap{}}).Error
+				})
+				if err != nil {
+					return nil, err
+				}
+				fresh = openCanonicalStore(t, cleanup)
+				return mapClaimResponse("stale", "a"), nil
+			})
+			if err := p.runMap(); !errors.Is(err, errCanonicalMapPersist) || fresh == nil || countCanonicalMapRows(t, db) != 0 || len(p.mapExtracts) != 0 {
+				t.Fatalf("delayed inference escaped fence: %v", err)
+			}
+			stale := p.deps.WikiMapBatches
+			p.deps.WikiMapBatches = fresh
+			p.deps.Chat = chatFunc(func(context.Context, common.ChatRequest) (*common.ChatResponse, error) {
+				return mapClaimResponse("fresh", "a"), nil
+			})
+			if err := p.runMap(); err != nil || countCanonicalMapRows(t, db) != 1 {
+				t.Fatalf("new lifetime blocked: %v", err)
+			}
+			p.deps.WikiMapBatches = stale
+			if err := p.runMap(); !errors.Is(err, errCanonicalMapPersist) {
+				t.Fatalf("old lifetime adopted new winner: %v", err)
+			}
+		})
 	}
 }

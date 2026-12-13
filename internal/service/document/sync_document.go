@@ -174,11 +174,11 @@ func (s *DocumentService) insertSyncDocument(ctx context.Context, input service.
 		return service.DocumentUpsertResult{}, err
 	}
 	if err = s.publishSyncDocument(ctx, doc, location); err != nil {
-		return service.DocumentUpsertResult{}, s.rollbackAddFileFromKBError(ctx, doc, kb.ID, err)
+		return service.DocumentUpsertResult{}, s.rollbackAddFileFromKBError(ctx, doc, kb.TenantID, kb.ID, err)
 	}
 	// link 'file' 2 'file_system'
 	if err = s.addFileFromKB(ctx, doc, kbFolder.ID, kb.TenantID, kbFolder.UserID); err != nil {
-		return service.DocumentUpsertResult{}, s.rollbackAddFileFromKBError(ctx, doc, kb.ID, err)
+		return service.DocumentUpsertResult{}, s.rollbackAddFileFromKBError(ctx, doc, kb.TenantID, kb.ID, err)
 	}
 	// write metadata and do `auto_parse` (or not)
 	if err = s.afterSyncDocumentUpsert(ctx, input, doc, false, contentHash); err != nil {

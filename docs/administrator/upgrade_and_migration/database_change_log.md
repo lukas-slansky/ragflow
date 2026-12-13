@@ -38,11 +38,18 @@ table and its ownership index. It does not copy, rewrite or delete existing
 Wiki records. A retry can complete index creation if table creation already
 committed.
 
-The previous binary normally refuses startup against database version
-`000002`, even though the change is additive. Prepare and test a rollback
-binary that recognizes this migration and retains the previous compiler
-behavior. Drain compiler writers before switching versions. Retain the
-canonical table and migration history when rolling back the application.
+Migration `000003` adds `wiki_map_owner` with a composite primary key on
+tenant, dataset and document. New and upgraded installations apply both
+tables even when canonical MAP is disabled. Neither step backfills the
+document engine. If interrupted after DDL, rerun the normal migration
+command to complete the version history.
+
+Before upgrading, drain writers and prepare a rollback binary that supports
+`000003`, retains transactional cache cleanup and runs with
+`KNOWLEDGE_COMPILER_WIKI_CANONICAL_MAP=false` (the default). Earlier binaries
+reject the newer database at startup. Functional rollback changes compiler
+behavior and preserves both cache tables. Do not drop tables, downgrade
+`database_version` or override the startup check.
 
 ### Historical baseline execution order
 
@@ -91,6 +98,7 @@ The baseline also runs `SeedCanvasTemplates`. It seeds only workflow templates a
 | Unversioned | Preserve the precision of existing MySQL `datetime` columns during `AutoMigrate` | Stored column type checked on each run; no version marker |
 | `000001`          | Delete the historical `mysql_migration.database.version` setting                                             | Highest applied `database_version.id` is below `1` |
 | `000002`          | Add an immutable canonical Wiki MAP batch table with a batch primary key and a scoped ownership index       | Highest applied `database_version.id` is below `2` |
+| `000003`          | Add the scoped Wiki MAP owner generation table | Highest applied `database_version.id` is below `3` |
 
 The two tenant model steps are cumulative: a database at `v0.26.0` still runs the `v0.27.2` step, and a database at or above `v0.27.2` runs neither.
 

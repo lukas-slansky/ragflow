@@ -99,12 +99,6 @@ func (dao *DocumentDAO) IncrementCounts(ctx context.Context, db *gorm.DB, id str
 		}).Error
 }
 
-// Delete hard-deletes document by ID. Returns rows affected.
-func (dao *DocumentDAO) Delete(ctx context.Context, db *gorm.DB, id string) (int64, error) {
-	result := db.WithContext(ctx).Where("id = ?", id).Delete(&entity.Document{})
-	return result.RowsAffected, result.Error
-}
-
 // List documents
 func (dao *DocumentDAO) List(ctx context.Context, db *gorm.DB, offset, limit int) ([]*entity.Document, int64, error) {
 	var documents []*entity.Document

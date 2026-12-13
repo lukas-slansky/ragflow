@@ -19,9 +19,11 @@ package service
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"ragflow/internal/common"
+	"ragflow/internal/dao"
 	"ragflow/internal/engine"
 	"ragflow/internal/entity"
 	"ragflow/internal/ingestion/knowledge_compile"
@@ -420,6 +422,31 @@ func memoryIDs(memories []entity.Memory) []string {
 }
 
 func (data *userDeletionData) deleteDatabaseRows(ctx context.Context, tx *gorm.DB, userID string, result *DeleteUserResult) error {
+	// Lock datasets in a stable order before task and document cleanup.
+	byDataset := make(map[string][]string)
+	tenants := make(map[string]string)
+	var datasets []string
+	for _, kb := range data.datasets {
+		tenants[kb.ID] = kb.TenantID
+		datasets = append(datasets, kb.ID)
+	}
+	for id, tenant := range data.docTenants {
+		tenants[id] = tenant
+		datasets = append(datasets, id)
+	}
+	for _, doc := range data.documents {
+		byDataset[doc.KbID] = append(byDataset[doc.KbID], doc.ID)
+	}
+	slices.Sort(datasets)
+	for _, id := range datasets {
+		var ids []string
+		if _, keepDataset := data.docTenants[id]; keepDataset {
+			ids = byDataset[id]
+		}
+		if err := dao.ReclaimWikiMapBatches(tx, tenants[id], id, ids); err != nil {
+			return err
+		}
+	}
 	selectIDs := func(model interface{}, condition string, args ...interface{}) ([]string, error) {
 		var ids []string
 		err := tx.WithContext(ctx).Model(model).Where(condition, args...).Pluck("id", &ids).Error
@@ -599,8 +626,14 @@ func (data *userDeletionData) deleteDatabaseRows(ctx context.Context, tx *gorm.D
 	if err := removeIDs("file document links", &entity.File2Document{}, "file_id", data.fileIDs); err != nil {
 		return err
 	}
-	if err := removeIDs("documents", &entity.Document{}, "id", data.documentIDs); err != nil {
-		return err
+	// A document ID from the earlier snapshot may have moved to another
+	// dataset. Never delete outside the scope whose cache we reclaimed.
+	for _, id := range datasets {
+		for ids := range slices.Chunk(byDataset[id], 1000) {
+			if _, err := remove("documents", &entity.Document{}, "kb_id = ? AND id IN ?", id, ids); err != nil {
+				return err
+			}
+		}
 	}
 	if err := deleteFileCommitsEE(ctx, tx, userID, data.fileIDs, data.datasetIDs, result); err != nil {
 		return err

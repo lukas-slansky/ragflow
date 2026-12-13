@@ -392,7 +392,7 @@ func (s *DocumentService) deleteDocumentFull(ctx context.Context, docID string) 
 	if err := s.deleteDocEngineData(ctx, docID, kb.TenantID, doc.KbID, variants, taskTypes); err != nil {
 		return err
 	}
-	fileIDs, err := s.deleteDocRecordWithCounters(ctx, doc, kb.ID, true)
+	fileIDs, err := s.deleteDocRecordWithCounters(ctx, doc, kb.TenantID, kb.ID, true)
 	if err != nil {
 		return err
 	}
@@ -458,7 +458,7 @@ func (s *DocumentService) RemoveDocumentKeepFile(ctx context.Context, docID stri
 	}
 	// The mappings stay: the caller is expected to remove them separately, and
 	// this path keeps the file row and blob alive.
-	if _, err := s.deleteDocRecordWithCounters(ctx, doc, kb.ID, false); err != nil {
+	if _, err := s.deleteDocRecordWithCounters(ctx, doc, kb.TenantID, kb.ID, false); err != nil {
 		return err
 	}
 	if err := recordDeleteVersion(ctx, kb.ID, version,
@@ -603,10 +603,13 @@ func (s *DocumentService) deleteDocEngineData(ctx context.Context, docID, tenant
 // deleting them after the document row has already committed turned a mapping
 // failure into "the delete reports an error although the document is gone",
 // and the retry cannot do anything about it because the row is gone.
-func (s *DocumentService) deleteDocRecordWithCounters(ctx context.Context, doc *entity.Document, kbID string, dropMappings bool) ([]string, error) {
+func (s *DocumentService) deleteDocRecordWithCounters(ctx context.Context, doc *entity.Document, tenantID, kbID string, dropMappings bool) ([]string, error) {
 	var fileIDs []string
 	err := dao.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		fileIDs = nil
+		if err := dao.ReclaimWikiMapBatches(tx, tenantID, kbID, []string{doc.ID}); err != nil {
+			return err
+		}
 		if dropMappings {
 			mappings, mapErr := s.file2DocumentDAO.GetByDocumentID(ctx, tx, doc.ID)
 			if mapErr != nil {
@@ -615,7 +618,7 @@ func (s *DocumentService) deleteDocRecordWithCounters(ctx context.Context, doc *
 			fileIDs = uniqueFileIDs(mappings)
 		}
 
-		result := tx.Where("id = ?", doc.ID).Delete(&entity.Document{})
+		result := tx.Where("id = ? AND kb_id = ?", doc.ID, kbID).Delete(&entity.Document{})
 		if result.Error != nil {
 			return fmt.Errorf("failed to delete document %s: %w", doc.ID, result.Error)
 		}
@@ -652,10 +655,10 @@ func (s *DocumentService) deleteDocRecordWithCounters(ctx context.Context, doc *
 	return fileIDs, nil
 }
 
-func (s *DocumentService) rollbackAddFileFromKBError(ctx context.Context, doc *entity.Document, kbID string, err error) error {
+func (s *DocumentService) rollbackAddFileFromKBError(ctx context.Context, doc *entity.Document, tenantID, kbID string, err error) error {
 	// The rollback runs before the mapping is created, so there is nothing to
 	// drop beyond the document row and its counters.
-	if _, cleanupErr := s.deleteDocRecordWithCounters(ctx, doc, kbID, false); cleanupErr != nil {
+	if _, cleanupErr := s.deleteDocRecordWithCounters(ctx, doc, tenantID, kbID, false); cleanupErr != nil {
 		return fmt.Errorf("%w; rollback cleanup failed: %w", err, cleanupErr)
 	}
 	return err

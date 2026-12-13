@@ -1588,6 +1588,7 @@ func (s *PipelineExecutor) runPipelineWithDSL(ctx context.Context, dsl string) (
 	// injected into Extractor components above — are passed to Run as
 	// override_params, keyed by cpnID with override-wins. The DSL itself is
 	// compiled unchanged.
+	ctx = s.withCompilerRun(ctx, pipe)
 	output, err := pipe.Run(ctx, inputs, parserConfig)
 	if err != nil {
 		return nil, dsl, err
@@ -1600,6 +1601,13 @@ func (s *PipelineExecutor) runPipelineWithDSL(ctx context.Context, dsl string) (
 		return nil, dsl, err
 	}
 	return payload, logDSL, nil
+}
+
+func (s *PipelineExecutor) withCompilerRun(ctx context.Context, pipe *pipelinepkg.Pipeline) context.Context {
+	if !kcWiringDeps.canonicalMap || !pipe.HasCompiler() {
+		return ctx
+	}
+	return withWikiMapRun(ctx, s.taskCtx.Tenant.ID, s.taskCtx.KB.ID, s.taskCtx.Doc.ID)
 }
 
 // buildLogDSL keeps operation logs definition-only, excluding component outputs.

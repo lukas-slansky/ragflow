@@ -27,9 +27,9 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 
+	"ragflow/internal/common"
 	"ragflow/internal/dao"
 	"ragflow/internal/entity"
 	kc "ragflow/internal/ingestion/component/knowledge_compiler/common"
@@ -40,27 +40,70 @@ const wikiMapBatchStorageTimeout = 10 * time.Second
 var (
 	errWikiMapBatchInvalid = errors.New("wiki MAP batch: invalid key or metadata")
 	errWikiMapBatchSize    = errors.New("wiki MAP batch: payload must be between 1 byte and 1 MiB")
-	errWikiMapBatchOwner   = errors.New("wiki MAP batch: metadata owner no longer exists in scope")
+	errWikiMapBatchOwner   = dao.ErrWikiMapOwner
 	errWikiMapBatchLookup  = errors.New("wiki MAP batch: canonical lookup failed")
 	errWikiMapBatchWrite   = errors.New("wiki MAP batch: canonical write could not be confirmed")
 )
 
 type wikiMapBatchStore struct {
-	db *gorm.DB
+	db    *gorm.DB
+	owner entity.WikiMapOwner
 }
 
-// NewWikiMapBatchStore takes the root metadata DB with strongly consistent reads.
-// Winner verification must run outside any caller-owned transaction.
-func NewWikiMapBatchStore(db *gorm.DB) kc.WikiMapBatchStore {
-	if db == nil {
-		return &wikiMapBatchStore{}
+// OpenWikiMapBatchStore pins a lifetime before inference. Only admission can
+// mint a token. Jobs, retries and reconciliation always use the pinned value.
+func OpenWikiMapBatchStore(ctx context.Context, db *gorm.DB, tenantID, datasetID, documentID string) (kc.WikiMapBatchStore, error) {
+	if db == nil || !validWikiMapBatchLabel(tenantID) || !validWikiMapBatchLabel(datasetID) || !validWikiMapBatchLabel(documentID) {
+		return nil, errWikiMapBatchInvalid
 	}
 	if _, inTransaction := db.Statement.ConnPool.(gorm.TxCommitter); inTransaction {
-		return &wikiMapBatchStore{}
+		return nil, errWikiMapBatchWrite
 	}
-	// GORM's debug SQL interpolates bound arguments, including extract content.
-	// Keep this session silent and sanitize driver errors before returning them.
-	return &wikiMapBatchStore{db: db.Session(&gorm.Session{Logger: logger.Discard})}
+	ctx, cancel := context.WithTimeout(ctx, wikiMapBatchStorageTimeout)
+	defer cancel()
+	s := &wikiMapBatchStore{db: db.Session(&gorm.Session{Logger: logger.Discard})}
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := dao.LockWikiMapOwners(tx, tenantID, datasetID, []string{documentID}); err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errWikiMapBatchOwner
+			}
+			return err
+		}
+		// Do not adopt unowned payloads if lifecycle metadata was lost.
+		var keys []string
+		if err := tx.Model(&entity.WikiMapBatch{}).Where("tenant_id = ? AND dataset_id = ? AND document_id = ?", tenantID, datasetID, documentID).Limit(1).Pluck("batch_key", &keys).Error; err != nil {
+			return err
+		}
+		err := tx.Take(&s.owner, "tenant_id = ? AND dataset_id = ? AND document_id = ?", tenantID, datasetID, documentID).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			if len(keys) > 0 {
+				return kc.ErrWikiMapBatchIntegrity
+			}
+			s.owner = entity.WikiMapOwner{TenantID: tenantID, DatasetID: datasetID, DocumentID: documentID, Generation: common.GenerateUUID()}
+			return tx.Create(&s.owner).Error
+		}
+		if err != nil {
+			return err
+		}
+		if s.owner.TenantID != tenantID || s.owner.DatasetID != datasetID || s.owner.DocumentID != documentID || len(s.owner.Generation) != 32 {
+			return errWikiMapBatchOwner
+		}
+		return nil
+	})
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if errors.Is(err, errWikiMapBatchOwner) || errors.Is(err, kc.ErrWikiMapBatchIntegrity) {
+		return nil, err
+	}
+	if err != nil {
+		return nil, errWikiMapBatchWrite
+	}
+	return s, nil
+}
+
+func (s *wikiMapBatchStore) owns(key kc.WikiMapBatchKey) bool {
+	return s.owner.TenantID == key.TenantID && s.owner.DatasetID == key.DatasetID && s.owner.DocumentID == key.DocumentID
 }
 
 func (s *wikiMapBatchStore) Get(ctx context.Context, key kc.WikiMapBatchKey) (*kc.WikiMapBatch, error) {
@@ -86,6 +129,9 @@ func (s *wikiMapBatchStore) Get(ctx context.Context, key kc.WikiMapBatchKey) (*k
 }
 
 func (s *wikiMapBatchStore) load(ctx context.Context, key kc.WikiMapBatchKey) (*kc.WikiMapBatch, error) {
+	if !s.owns(key) {
+		return nil, nil
+	}
 	var row entity.WikiMapBatch
 	err := s.db.WithContext(ctx).
 		Where("batch_key = ? AND tenant_id = ? AND dataset_id = ? AND document_id = ?",
@@ -93,6 +139,7 @@ func (s *wikiMapBatchStore) load(ctx context.Context, key kc.WikiMapBatchKey) (*
 		Where(`EXISTS (SELECT 1 FROM document d JOIN knowledgebase k ON k.id = d.kb_id
 			WHERE d.id = wiki_map_batch.document_id AND k.id = wiki_map_batch.dataset_id
 			AND k.tenant_id = wiki_map_batch.tenant_id)`).
+		Where(`EXISTS (SELECT 1 FROM wiki_map_owner o WHERE o.document_id = wiki_map_batch.document_id AND o.tenant_id = wiki_map_batch.tenant_id AND o.dataset_id = wiki_map_batch.dataset_id AND o.generation = ?)`, s.owner.Generation).
 		Take(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
@@ -137,6 +184,9 @@ func (s *wikiMapBatchStore) createOrGet(ctx context.Context, candidate kc.WikiMa
 	}
 	if s.db == nil {
 		return nil, "", errWikiMapBatchWrite
+	}
+	if !s.owns(candidate.WikiMapBatchKey) {
+		return nil, "", errWikiMapBatchOwner
 	}
 	candidate.Payload = bytes.Clone(candidate.Payload)
 	row := entity.WikiMapBatch{
@@ -214,29 +264,15 @@ func wikiMapBatchRetryError(err error) error {
 
 func (s *wikiMapBatchStore) insert(ctx context.Context, row *entity.WikiMapBatch) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		switch tx.Dialector.Name() {
-		case "sqlite":
-			// SQLite has no FOR UPDATE. Acquire the write lock before reading
-			// either owner so deletion cannot race a deferred transaction upgrade.
-			if err := tx.Exec("UPDATE wiki_map_batch SET batch_key = batch_key WHERE 1 = 0").Error; err != nil {
-				return err
+		if err := dao.LockWikiMapOwners(tx, row.TenantID, row.DatasetID, []string{row.DocumentID}); err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errWikiMapBatchOwner
 			}
-		case "mysql", "postgres":
-		default:
-			return errWikiMapBatchWrite
-		}
-		lock := clause.Locking{Strength: "UPDATE"}
-		var dataset entity.Knowledgebase
-		err := tx.Clauses(lock).Select("id", "tenant_id").Take(&dataset, "id = ?", row.DatasetID).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && (dataset.TenantID != row.TenantID || dataset.ID != row.DatasetID)) {
-			return errWikiMapBatchOwner
-		}
-		if err != nil {
 			return err
 		}
-		var document entity.Document
-		err = tx.Clauses(lock).Select("id", "kb_id").Take(&document, "id = ?", row.DocumentID).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && (document.KbID != row.DatasetID || document.ID != row.DocumentID)) {
+		var owner entity.WikiMapOwner
+		err := tx.Take(&owner, "tenant_id = ? AND dataset_id = ? AND document_id = ?", row.TenantID, row.DatasetID, row.DocumentID).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && owner != s.owner) {
 			return errWikiMapBatchOwner
 		}
 		if err != nil {

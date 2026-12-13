@@ -38,3 +38,14 @@ type WikiMapBatch struct {
 func (WikiMapBatch) TableName() string {
 	return "wiki_map_batch"
 }
+
+// WikiMapOwner identifies one lifetime of a document's canonical cache.
+// Reclamation removes this row in the same transaction as the batches.
+type WikiMapOwner struct {
+	TenantID   string `gorm:"primaryKey;size:32;not null"`
+	DatasetID  string `gorm:"primaryKey;size:32;not null"`
+	DocumentID string `gorm:"primaryKey;size:32;not null"`
+	Generation string `gorm:"size:32;not null"`
+}
+
+func (WikiMapOwner) TableName() string { return "wiki_map_owner" }

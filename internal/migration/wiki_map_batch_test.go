@@ -12,7 +12,7 @@ import (
 )
 
 func TestMigrateWikiMapBatch(t *testing.T) {
-	for _, path := range []string{"fresh", "upgrade", "resume"} {
+	for _, path := range []string{"fresh", "upgrade", "resume", "resume owner"} {
 		t.Run(path, func(t *testing.T) {
 			ctx := t.Context()
 			db := openMigrationTestDB(t).Session(&gorm.Session{Logger: logger.Discard})
@@ -42,13 +42,30 @@ func TestMigrateWikiMapBatch(t *testing.T) {
 				}
 				insertMigratedWikiMapBatch(t, db, strings.Repeat("a", 64))
 			}
+			if path == "resume owner" {
+				if err := migrate(ctx, db, migrateLegacy, []migrationStep{steps[1], steps[2]}); err != nil {
+					t.Fatal(err)
+				}
+				if err := addWikiMapOwnerTable(ctx, db); err != nil {
+					t.Fatal(err)
+				}
+			}
 			for range 2 {
 				if err := Migrate(ctx, db); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if latest, _, err := readVersion(ctx, db); err != nil || latest != 2 {
+			if latest, _, err := readVersion(ctx, db); err != nil || latest != 3 {
 				t.Fatalf("migration version = %d, err = %v", latest, err)
+			}
+			if !db.Migrator().HasTable(&entity.WikiMapOwner{}) {
+				t.Fatal("missing generation table")
+			}
+			if err := migrate(ctx, db, migrateLegacy, []migrationStep{steps[1], steps[2]}); err == nil || !strings.Contains(err.Error(), "older than database version") {
+				t.Fatal("older binary accepted new schema")
+			}
+			if need, err := NeedsMigration(ctx, db, false); err != nil || need {
+				t.Fatal("migration-aware rollback startup check failed")
 			}
 			if !db.Migrator().HasIndex(table, "idx_wiki_map_batch_owner") {
 				t.Fatal("missing ownership index")

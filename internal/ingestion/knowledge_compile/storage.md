@@ -90,37 +90,63 @@ A write cancelled around commit may still have committed. A later invocation
 can discover that row. The store uses a silent SQL session and returns
 sanitized errors.
 
+### Activation and rollback
+
+Canonical MAP is off by default. Set `KNOWLEDGE_COMPILER_WIKI_CANONICAL_MAP=true`
+on all ingestion workers to opt in after migration. The compiler wiring reads
+this boolean at process initialization. Unset, blank and invalid values select
+the existing document-engine MAP path. A template cannot override it.
+Drain workers and restart them with a consistent setting when changing modes.
+
+When enabled, pipelines with a Compiler node pin a cache generation before
+processing inputs. Dirty Wiki recompilation pins it before loading current
+source chunks. All templates and jobs in a run share that generation. Other
+compiler variants ignore admission errors. A Wiki run requires its scoped
+store, the lifecycle table and the active-state engine. Admission, read,
+integrity or persistence errors fail the run without consulting historical
+extractions. The document engine continues to hold active snapshots.
+
+For functional rollback, drain workers, disable the setting and restart.
+The previous MAP path uses its original cache keys. Switching modes can
+recompute evidence within the same active-state lineage. Both caches survive
+a mode change. Permanent owner deletion still reclaims SQL cache rows while
+canonical MAP is disabled.
+
+For application rollback use a binary that understands migration `000003`,
+retains the deletion hooks and selects the previous MAP behavior. Check its
+startup migration gate before admitting work. A binary ending at `000001`
+or `000002` rejects the upgraded database. Retain the tables and migration
+history. Never bypass the version check or edit migration history to roll
+back application behavior.
+
 ### Ownership and deletion
 
-Each write locks the dataset and then the document for the duration of its
-insert transaction. On SQLite, the write transaction acquires SQLite's
-database-wide write lock before reading either owner. The transaction verifies
-the dataset's tenant and the document's dataset. A committed metadata deletion
-therefore prevents a stale worker from inserting a batch for that owner.
-Document and dataset IDs must identify one lifetime and must never be reused
-after hard reclamation.
+The authoritative owners are the metadata dataset and its document.
+Timestamps and IDs alone cannot distinguish a restored or reused identity.
+The `wiki_map_owner` table holds one random generation per admitted tenant,
+dataset and document. Admission creates it only when the owner exists and
+there are no orphaned payloads. Admission and insertion take the dataset
+lock first, then the document lock. SQLite takes the database writer lock
+before either read. Each transaction ends before further inference.
 
-When compiler integration enables writes, the reclamation paths must remove
-canonical rows by tenant, dataset, and document in the same metadata transaction
-as hard deletion of the owner. Acquire owner locks in dataset-then-document
-order before deleting associated cache rows. The scoped ownership index also
-supports deleting all canonical records for a dataset. Existing document
-engine cleanup cannot remove these metadata rows.
+Reads and ambiguous-write reconciliation require the pinned generation.
+Insertion verifies it inside the locked transaction and cannot create it.
+The generation governs eligibility only. It never changes the batch digest
+or active-state key. A newly admitted run after reclamation receives a fresh
+generation even when the owner retains the same IDs.
 
-If a later cleanup path needs to reclaim the cache while retaining the
-metadata owner, it must first introduce a persistent eligibility fence or owner
-generation. The insert transaction must check that fence, and reclamation
-must change it and remove the rows atomically. Deleting cache rows while leaving
-eligible ownership unchanged would allow an older worker to insert again.
-Soft deletion and version retention need to decide when hard reclamation
-is permitted before integrating the store.
+Hard deletion calls `dao.ReclaimWikiMapBatches` inside the owner transaction.
+A dataset-wide delete locks the dataset, excluding all its cache writers.
+Document deletion also locks the selected documents. The transaction removes
+payloads and generations together. An earlier insert is removed by cleanup,
+and a later stale insert fails. A rollback restores both. External storage
+cleanup and delayed deletion events must never independently delete these
+rows by ID. Every metadata writer that reclaims owners must follow this
+contract, including any downstream restore or purge paths.
 
-Canonical execution is available through the compiler's `Deps.WikiMapBatches`
-dependency. Tests inject it explicitly. The production resolver leaves it
-unset, so deployments continue to use document-engine MAP storage. There is
-no environment or template setting that enables canonical execution. Migration
-creates an empty table and leaves historical extraction and active-state
-records in place.
+In-place edits, re-parsing, re-chunking, cancellation and dirty recompilation
+retain the generation. Identity changes cause cache misses while intact
+batches and prior budgets remain reusable. No age-based eviction is applied.
 
 ### Canonical identity and payload
 
@@ -181,7 +207,3 @@ produced a candidate. Persistence completion means the store confirmed a
 new commit and the returned canonical record passed projection checks.
 An acknowledged commit can be reported even if the run returns cancelled.
 The events carry no source contents, persistent identifiers, or raw errors.
-
-Before production wiring enables writes, WCR-04D must integrate owner deletion
-and cache cleanup, fence delayed workers, verify concurrent owner deletion
-and canonical insertion against MySQL, and verify migration-aware rollback.

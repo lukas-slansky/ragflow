@@ -545,6 +545,9 @@ func (d *DatasetService) DeleteDatasetTx(ctx context.Context, db *gorm.DB, kb *e
 	datasetNameID := datasetNameAndID(kb)
 
 	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := dao.ReclaimWikiMapBatches(tx, kb.TenantID, kb.ID, nil); err != nil {
+			return err
+		}
 		// Match the run-identity paths: lock documents before ingestion tasks.
 		// Project only the columns the external cleanup needs.
 		var documents []entity.Document

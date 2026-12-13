@@ -272,9 +272,22 @@ func TestRebuildConnectorDeletesOldSyncCheckpointsBeforePublishing(t *testing.T)
 		getSyncCheckpointDeleter = previousDeleter
 	})
 
+	if err := db.AutoMigrate(&entity.WikiMapOwner{}, &entity.WikiMapBatch{}, &entity.Document{}, &entity.File2Document{}, &entity.Task{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&entity.Document{ID: "replaced", KbID: "kb-1", SourceType: "gmail/conn-1", ParserConfig: entity.JSONMap{}}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&entity.WikiMapOwner{TenantID: "user-1", DatasetID: "kb-1", DocumentID: "replaced", Generation: "old"}).Error; err != nil {
+		t.Fatal(err)
+	}
 	ok, code, err := NewConnectorService().RebuildConnector(serviceTestContext(t, "user-1", "user-1"), "conn-1", "kb-1")
 	if err != nil {
 		t.Fatalf("RebuildConnector error: %v", err)
+	}
+	var owners int64
+	if db.Model(&entity.WikiMapOwner{}).Count(&owners).Error != nil || owners != 0 {
+		t.Fatal("rebuild left a stale cache owner")
 	}
 	if !ok || code != common.CodeSuccess {
 		t.Fatalf("ok/code = %v/%v, want true/success", ok, code)

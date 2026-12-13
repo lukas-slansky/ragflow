@@ -185,8 +185,9 @@ func (c *dirtyWikiMAPCapture) Chat(_ context.Context, request kc.ChatRequest) (*
 }
 
 func TestDirtyWikiStoredSourceTextReachesMAPRequest(t *testing.T) {
+	t.Setenv("KNOWLEDGE_COMPILER_WIKI_CANONICAL_MAP", "true")
 	eng, publisher, request := dirtyWikiReconcileSetup(t)
-	if err := kcWiringDeps.DB.AutoMigrate(&entity.Document{}, &entity.CompilationTemplate{}); err != nil {
+	if err := kcWiringDeps.DB.AutoMigrate(&entity.Document{}, &entity.CompilationTemplate{}, &entity.WikiMapBatch{}, &entity.WikiMapOwner{}); err != nil {
 		t.Fatal(err)
 	}
 	doc := entity.Document{ID: "document", KbID: "dataset", ParserConfig: entity.JSONMap{"compilation_template_id": "template"}}
@@ -205,9 +206,13 @@ func TestDirtyWikiStoredSourceTextReachesMAPRequest(t *testing.T) {
 	eng.rows["foreign-source"] = foreign
 	chat := &dirtyWikiMAPCapture{}
 	var gotEmbeddingModel string
-	kc.SetDepsResolver(func(_ context.Context, _, _, embeddingModel string) (kc.Deps, error) {
+	kc.SetDepsResolver(func(ctx context.Context, _, _, embeddingModel string) (kc.Deps, error) {
 		gotEmbeddingModel = embeddingModel
-		return kc.Deps{Chat: chat}, nil
+		run := wikiMapRunForContext(ctx)
+		if run.store == nil || run.err != nil {
+			t.Fatalf("dirty Wiki run missing admission: %v", run.err)
+		}
+		return kc.Deps{Chat: chat, WikiMapBatches: run.store}, nil
 	})
 	t.Cleanup(func() { kc.SetDepsResolver(newKnowledgeCompilerDepsResolver()) })
 	// This follows the dirty-document loader, production component conversion,

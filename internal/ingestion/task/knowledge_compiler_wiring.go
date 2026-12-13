@@ -66,8 +66,9 @@ import (
 // compiler and the Deps resolver fail loud; a nil DB makes the resolver panic on
 // a missing Infinity chunk table, which the runner surfaces as a failed compile.
 var kcWiringDeps struct {
-	DB     *gorm.DB
-	Engine engine.DocEngine
+	DB           *gorm.DB
+	Engine       engine.DocEngine
+	canonicalMap bool
 }
 
 // InitKnowledgeCompilerDeps binds the relational handle and document engine used
@@ -79,6 +80,35 @@ var kcWiringDeps struct {
 func InitKnowledgeCompilerDeps(db *gorm.DB, eng engine.DocEngine) {
 	kcWiringDeps.DB = db
 	kcWiringDeps.Engine = eng
+	kcWiringDeps.canonicalMap = appcommon.GetEnvBool("KNOWLEDGE_COMPILER_WIKI_CANONICAL_MAP", false)
+}
+
+type wikiMapRunKey struct{}
+
+type wikiMapRun struct {
+	store kc.WikiMapBatchStore
+	err   error
+}
+
+// Pin admission before reading source data. Every template and worker inherits
+// the same lifetime. Only the Wiki variant consumes an admission failure.
+func withWikiMapRun(ctx context.Context, tenantID, datasetID, documentID string) context.Context {
+	if !kcWiringDeps.canonicalMap {
+		return ctx
+	}
+	store, err := knowledge_compile.OpenWikiMapBatchStore(ctx, kcWiringDeps.DB, tenantID, datasetID, documentID)
+	return context.WithValue(ctx, wikiMapRunKey{}, wikiMapRun{store, err})
+}
+
+func wikiMapRunForContext(ctx context.Context) wikiMapRun {
+	if !kcWiringDeps.canonicalMap {
+		return wikiMapRun{}
+	}
+	run, ok := ctx.Value(wikiMapRunKey{}).(wikiMapRun)
+	if !ok || kcWiringDeps.Engine == nil {
+		return wikiMapRun{err: errors.New("wiki: canonical MAP run unavailable")}
+	}
+	return run
 }
 
 func init() {
@@ -189,6 +219,9 @@ func datasetArtifactHistorySubject(ctx context.Context, datasetID string, datase
 }
 
 func compileDirtyWikiDocument(ctx context.Context, request knowledge_compile.WikiDirtyRequest) error {
+	if kcWiringDeps.DB == nil {
+		return errors.New("Wiki dirty compile: metadata database unavailable")
+	}
 	// The worker runs without a request user, so the version it records would name
 	// nobody. The edit that scheduled the regeneration left its user on the dirty
 	// row; naming it here attributes the regenerated version to the person whose
@@ -228,6 +261,10 @@ func compileDirtyWikiDocument(ctx context.Context, request knowledge_compile.Wik
 		return fmt.Errorf("Wiki dirty compile: load dataset: %w", err)
 	}
 	ctx = knowledgecompiler.WithDatasetEmbeddingModel(ctx, knowledgeCompilerEmbeddingModelForDataset(dataset))
+	ctx = withWikiMapRun(ctx, request.TenantID, request.DatasetID, request.DocumentID)
+	if err := wikiMapRunForContext(ctx).err; err != nil {
+		return err
+	}
 	sourceChunks, err := loadActiveSourceChunks(ctx, request)
 	if err != nil {
 		return err
@@ -869,7 +906,10 @@ func newKnowledgeCompilerDepsResolver() kc.DepsResolver {
 			return embedderVectorSize(ctx, embedder)
 		})
 
+		run := wikiMapRunForContext(ctx)
 		return kc.Deps{
+			WikiMapBatches:  run.store,
+			WikiMapBatchErr: run.err,
 			Chat:            &kcChatInvoker{factory: modelFactory, tenantID: tenantID, llmID: llmID, db: kcWiringDeps.DB},
 			Embed:           embedder,
 			WikiPages:       &kcWikiPageStore{docEngine: kcWiringDeps.Engine},

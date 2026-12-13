@@ -291,12 +291,19 @@ func TestDeleteDatasetTxUsesCallerDB(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := db.Create(&entity.WikiMapOwner{TenantID: "tenant-1", DatasetID: "kb-1", DocumentID: "doc-1", Generation: "old"}).Error; err != nil {
+		t.Fatal(err)
+	}
 	eng := &countingDeleteEngine{}
 	svc := testDatasetUpdateService(t)
 	svc.docEngine = eng
 	err = db.Transaction(func(tx *gorm.DB) error {
 		if _, e := svc.DeleteDatasetTx(t.Context(), tx, kb); e != nil {
 			return e
+		}
+		var owners int64
+		if tx.Model(&entity.WikiMapOwner{}).Count(&owners).Error != nil || owners != 0 {
+			t.Fatal("dataset delete left stale owner")
 		}
 		// Simulate a caller that rolls back: the plan is discarded and no
 		// external cleanup is invoked.
@@ -308,6 +315,10 @@ func TestDeleteDatasetTxUsesCallerDB(t *testing.T) {
 
 	// The outer transaction rolled back: every row the delete touched must
 	// still be present. If the delete used dao.DB instead of tx, these are gone.
+	var owners int64
+	if db.Model(&entity.WikiMapOwner{}).Count(&owners).Error != nil || owners != 1 {
+		t.Fatal("dataset rollback lost generation")
+	}
 	var kbCount int64
 	if e := db.Model(&entity.Knowledgebase{}).Where("id = ?", "kb-1").Count(&kbCount).Error; e != nil || kbCount != 1 {
 		t.Fatalf("rollback did not restore knowledgebase: count=%d, err=%v", kbCount, e)

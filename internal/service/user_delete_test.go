@@ -110,6 +110,7 @@ func setupUserDeletionDB(t *testing.T) *gorm.DB {
 	models := []interface{}{
 		&entity.User{}, &entity.Tenant{}, &entity.UserTenant{},
 		&entity.Knowledgebase{}, &entity.Document{}, &entity.Task{}, &entity.File{}, &entity.File2Document{},
+		&entity.WikiMapBatch{}, &entity.WikiMapOwner{},
 		&entity.Chat{}, &entity.ChatSession{}, &entity.ConversationMessage{}, &entity.ConversationReference{},
 		&entity.API4Conversation{}, &entity.API4ConversationMessage{}, &entity.API4ConversationReference{},
 		&entity.ChatChannel{}, &entity.UserCanvas{}, &entity.UserCanvasVersion{},
@@ -177,6 +178,7 @@ func TestDeleteUserRemovesOwnedDataAndJoinedDocuments(t *testing.T) {
 	insert("INSERT INTO tenant_model_instance (id, instance_name, provider_id, api_key) VALUES (?, ?, ?, ?)", "instance", "custom", "provider", "secret")
 	insert("INSERT INTO tenant_model (id, model_name, provider_id, instance_id, model_type) VALUES (?, ?, ?, ?, ?)", "model", "model", "provider", "instance", 1)
 	insertFileCommitFixtures(t, insert)
+	insert("INSERT INTO wiki_map_owner (tenant_id,dataset_id,document_id,generation) VALUES ('user-1','own-kb','own-doc','a'),('team','team-kb','joined-doc','b'),('team','team-kb','other-doc','c')")
 
 	for _, table := range []string{"evaluation_datasets", "evaluation_cases", "evaluation_runs", "evaluation_results"} {
 		insert("CREATE TABLE " + table + " (id TEXT, tenant_id TEXT, created_by TEXT, dataset_id TEXT, run_id TEXT, case_id TEXT)")
@@ -194,6 +196,10 @@ func TestDeleteUserRemovesOwnedDataAndJoinedDocuments(t *testing.T) {
 	snapshot, result, err := service.DeleteTx(t.Context(), dao.DB, &entity.User{ID: "user-1", Email: "user@example.com"})
 	if err != nil {
 		t.Fatalf("DeleteTx: %v", err)
+	}
+	var owners []entity.WikiMapOwner
+	if err := db.Find(&owners).Error; err != nil || len(owners) != 1 || owners[0].DocumentID != "other-doc" {
+		t.Fatal("user deletion crossed cache scopes or left stale owners")
 	}
 	if warnings := service.CleanupUserExternal(t.Context(), snapshot); len(warnings) != 0 {
 		t.Fatalf("CleanupUserExternal warnings: %v", warnings)

@@ -32,6 +32,7 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 
+	"ragflow/internal/dao"
 	"ragflow/internal/entity"
 	kc "ragflow/internal/ingestion/component/knowledge_compiler/common"
 )
@@ -58,7 +59,7 @@ func wikiMapBatchFixture(t *testing.T) (string, *gorm.DB, kc.WikiMapBatch) {
 	db := openWikiMapBatchTestDB(t, path, logger.Discard)
 	// Use the same owner models as production. The numbered migration has
 	// separate tests that compare the actual migrated schema to this model.
-	if err := db.AutoMigrate(&entity.Knowledgebase{}, &entity.Document{}, &entity.WikiMapBatch{}); err != nil {
+	if err := db.AutoMigrate(&entity.Knowledgebase{}, &entity.Document{}, &entity.WikiMapBatch{}, &entity.WikiMapOwner{}); err != nil {
 		t.Fatal(err)
 	}
 	batch := kc.WikiMapBatch{
@@ -78,10 +79,19 @@ func wikiMapBatchFixture(t *testing.T) (string, *gorm.DB, kc.WikiMapBatch) {
 	return path, db, batch
 }
 
+func openTestBatchStore(t *testing.T, db *gorm.DB) *wikiMapBatchStore {
+	t.Helper()
+	store, err := OpenWikiMapBatchStore(t.Context(), db, "fixture-tenant", "fixture-dataset", "fixture-document")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store.(*wikiMapBatchStore)
+}
+
 func TestWikiMapBatchConcurrentWinnerAndReopen(t *testing.T) {
 	path, db1, batch := wikiMapBatchFixture(t)
 	db2 := openWikiMapBatchTestDB(t, path, logger.Discard)
-	stores := []kc.WikiMapBatchStore{NewWikiMapBatchStore(db1), NewWikiMapBatchStore(db2)}
+	stores := []kc.WikiMapBatchStore{openTestBatchStore(t, db1), openTestBatchStore(t, db2)}
 	candidates := []kc.WikiMapBatch{batch, batch}
 	candidates[1].Payload = []byte(`{"members":["fixture-chunk"],"extract":{"claims":["different execution"]}}`)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -125,7 +135,7 @@ func TestWikiMapBatchConcurrentWinnerAndReopen(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	reopened := NewWikiMapBatchStore(openWikiMapBatchTestDB(t, path, logger.Discard))
+	reopened := openTestBatchStore(t, openWikiMapBatchTestDB(t, path, logger.Discard))
 	got, err := reopened.Get(ctx, batch.WikiMapBatchKey)
 	if err != nil || got == nil || !bytes.Equal(got.Payload, a.winner.Payload) {
 		t.Fatalf("reopened store did not read the winner: %v", err)
@@ -147,7 +157,7 @@ func TestWikiMapBatchAmbiguousWrite(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, db, batch := wikiMapBatchFixture(t)
-			store := NewWikiMapBatchStore(db).(*wikiMapBatchStore)
+			store := openTestBatchStore(t, db)
 			calls := 0
 			got, outcome, err := store.createOrGet(t.Context(), batch, func(ctx context.Context, row *entity.WikiMapBatch) error {
 				calls++
@@ -187,7 +197,7 @@ func TestWikiMapBatchScopeAndReclamation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path, db, batch := wikiMapBatchFixture(t)
 			writerDB := openWikiMapBatchTestDB(t, path, logger.Discard)
-			store := NewWikiMapBatchStore(writerDB).(*wikiMapBatchStore)
+			store := openTestBatchStore(t, writerDB)
 			if _, _, err := store.CreateOrGet(t.Context(), batch); err != nil {
 				t.Fatal(err)
 			}
@@ -208,10 +218,14 @@ func TestWikiMapBatchScopeAndReclamation(t *testing.T) {
 
 			tx := db.WithContext(t.Context()).Begin()
 			defer tx.Rollback()
-			if err := tx.Where("id = ?", tc.id(batch)).Delete(tc.owner).Error; err != nil {
+			var ids []string
+			if tc.name == "document" {
+				ids = []string{batch.DocumentID}
+			}
+			if err := dao.ReclaimWikiMapBatches(tx, batch.TenantID, batch.DatasetID, ids); err != nil {
 				t.Fatal(err)
 			}
-			if err := tx.Where("batch_key = ?", batch.BatchKey).Delete(&entity.WikiMapBatch{}).Error; err != nil {
+			if err := tx.Where("id = ?", tc.id(batch)).Delete(tc.owner).Error; err != nil {
 				t.Fatal(err)
 			}
 			started := make(chan struct{})
@@ -240,10 +254,18 @@ func TestWikiMapBatchScopeAndReclamation(t *testing.T) {
 }
 
 func TestWikiMapBatchInsertHoldsOwnershipUntilCommit(t *testing.T) {
+	for _, scope := range []string{"document", "dataset"} {
+		t.Run(scope, func(t *testing.T) {
+			testInsertHoldsOwnership(t, scope == "dataset")
+		})
+	}
+}
+func testInsertHoldsOwnership(t *testing.T, dataset bool) {
 	path, db, batch := wikiMapBatchFixture(t)
 	writer := openWikiMapBatchTestDB(t, path, logger.Discard)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	store := openTestBatchStore(t, writer)
 	atInsert := make(chan struct{})
 	continueInsert := make(chan struct{})
 	if err := writer.Callback().Create().Before("gorm:create").Register("test:pause_batch_insert", func(tx *gorm.DB) {
@@ -258,7 +280,7 @@ func TestWikiMapBatchInsertHoldsOwnershipUntilCommit(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := NewWikiMapBatchStore(writer).CreateOrGet(ctx, batch)
+		_, _, err := store.CreateOrGet(ctx, batch)
 		done <- err
 	}()
 	select {
@@ -269,26 +291,47 @@ func TestWikiMapBatchInsertHoldsOwnershipUntilCommit(t *testing.T) {
 	if err := db.Exec("PRAGMA busy_timeout = 0").Error; err != nil {
 		t.Fatal(err)
 	}
-	err := db.Where("id = ?", batch.DocumentID).Delete(&entity.Document{}).Error
-	var coded interface{ Code() int }
-	if !errors.As(err, &coded) || coded.Code() != 5 {
-		t.Fatalf("concurrent metadata deletion should encounter SQLITE_BUSY, got %v", err)
+	reclaim := func(tx *gorm.DB) error {
+		ids := []string{batch.DocumentID}
+		if dataset {
+			ids = nil
+		}
+		if err := dao.ReclaimWikiMapBatches(tx, batch.TenantID, batch.DatasetID, ids); err != nil {
+			return err
+		}
+		if err := tx.Delete(&entity.Document{}, "id = ?", batch.DocumentID).Error; err != nil {
+			return err
+		}
+		if dataset {
+			return tx.Delete(&entity.Knowledgebase{}, "id = ?", batch.DatasetID).Error
+		}
+		return nil
 	}
+	err := db.Transaction(reclaim)
 	close(continueInsert)
+	if err == nil {
+		t.Fatal("cleanup bypassed outstanding insert")
+	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Where("id = ?", batch.DocumentID).Delete(&entity.Document{}).Error; err != nil {
+	if err := db.Transaction(reclaim); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := NewWikiMapBatchStore(db).Get(ctx, batch.WikiMapBatchKey); err != nil || got != nil {
+	for _, model := range []any{&entity.WikiMapOwner{}, &entity.WikiMapBatch{}} {
+		var n int64
+		if db.Model(model).Count(&n).Error != nil || n != 0 {
+			t.Fatal("reclamation left cache rows")
+		}
+	}
+	if got, err := store.Get(ctx, batch.WikiMapBatchKey); err != nil || got != nil {
 		t.Fatalf("cache row without its owner should be invisible: %v", err)
 	}
 }
 
 func TestWikiMapBatchPayloadAndIntegrity(t *testing.T) {
 	_, db, batch := wikiMapBatchFixture(t)
-	store := NewWikiMapBatchStore(db)
+	store := openTestBatchStore(t, db)
 	for _, size := range []int{0, kc.MaxWikiMapBatchPayloadBytes + 1} {
 		invalid := batch
 		invalid.Payload = make([]byte, size)
@@ -327,7 +370,7 @@ func TestWikiMapBatchCancellationAndSQLLogging(t *testing.T) {
 	sqlLogger := logger.New(log.New(&logged, "", 0), logger.Config{LogLevel: logger.Info})
 	db := openWikiMapBatchTestDB(t, path, sqlLogger)
 	logged.Reset()
-	store := NewWikiMapBatchStore(db).(*wikiMapBatchStore)
+	store := openTestBatchStore(t, db)
 	ctx, cancel := context.WithCancel(t.Context())
 	calls := 0
 	if got, _, err := store.createOrGet(ctx, batch, func(ctx context.Context, row *entity.WikiMapBatch) error {
@@ -364,5 +407,31 @@ func TestWikiMapBatchCancellationAndSQLLogging(t *testing.T) {
 	}
 	if logged.Len() != 0 {
 		t.Fatal("canonical store emitted SQL diagnostics at INFO")
+	}
+}
+
+func TestWikiMapBatchReclaimIsolationAndRollback(t *testing.T) {
+	_, db, batch := wikiMapBatchFixture(t)
+	store := openTestBatchStore(t, db)
+	if _, _, err := store.CreateOrGet(t.Context(), batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := dao.ReclaimWikiMapBatches(db, batch.TenantID, batch.DatasetID, nil); err == nil {
+		t.Fatal("nontransactional reclamation accepted")
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error { return dao.ReclaimWikiMapBatches(tx, "other", batch.DatasetID, nil) }); !errors.Is(err, dao.ErrWikiMapOwner) {
+		t.Fatal("tenant mismatch accepted")
+	}
+	rollback := errors.New("rollback")
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := dao.ReclaimWikiMapBatches(tx, batch.TenantID, batch.DatasetID, []string{batch.DocumentID}); err != nil {
+			return err
+		}
+		return rollback
+	}); !errors.Is(err, rollback) {
+		t.Fatal(err)
+	}
+	if got, err := store.Get(t.Context(), batch.WikiMapBatchKey); err != nil || got == nil {
+		t.Fatal("rollback lost generation or payload")
 	}
 }

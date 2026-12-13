@@ -609,6 +609,9 @@ func pageResultsDebug(pages []wikiPageResult) []string {
 }
 
 func (p *wikiPipeline) runMap() error {
+	if p.deps.WikiMapBatchErr != nil {
+		return p.deps.WikiMapBatchErr
+	}
 	budget := getWikiMapBatchTokens()
 	if p.deps.WikiMapBatches != nil {
 		return p.runCanonicalMap(budget)

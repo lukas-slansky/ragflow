@@ -142,6 +142,16 @@ func NewPipelineFromDSL(dsl []byte, taskID string, opts ...PipelineOption) (*Pip
 	return p, nil
 }
 
+// HasCompiler reports whether this canvas can invoke knowledge compilation.
+func (p *Pipeline) HasCompiler() bool {
+	for _, node := range p.canvas.Components {
+		if strings.EqualFold(node.Obj.ComponentName, schema.ComponentNameCompiler) {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidatePipeline enforces ingestion pipeline constraints.
 // Specifically, at most one Extractor component is permitted in the graph.
 func ValidatePipeline(cnv *canvas.Canvas) error {
